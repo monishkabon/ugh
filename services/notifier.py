@@ -39,6 +39,9 @@ def format_job_message(new_jobs: List[Union[Job, dict]]) -> str:
 
     html_body = f"""
     <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 650px; margin: 0 auto; background: #f8f9fa; padding: 20px; border-radius: 12px;">
+        <div style="color: #d32f2f; font-size: 11px; line-height: 1.5; text-align: center; margin-bottom: 12px; padding: 8px 14px; background-color: #fef2f2; border: 1px solid #fee2e2; border-radius: 6px;">
+            ⚠️ <strong>Disclaimer / Scam Warning:</strong> Legitimate employers will never ask for payment, registration fees, or sensitive financial information during the hiring process. Always verify job postings independently and stay cautious of fraudulent offers. beware besafe :)
+        </div>
         <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 24px; border-radius: 10px 10px 0 0; text-align: center;">
             <h1 style="margin: 0; font-size: 22px;">🔔 Internship Alert</h1>
             <p style="margin: 8px 0 0; opacity: 0.9; font-size: 14px;">{timestamp}</p>
