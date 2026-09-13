@@ -89,16 +89,24 @@ def send_email_notification(html_body: str, subject: str = "🔔 New Internship 
     try:
         msg = MIMEMultipart("alternative")
         msg["From"] = GMAIL_ADDRESS
-        msg["To"] = ", ".join(recipients)
+        # Protect recipient privacy: do not expose subscriber addresses in 'To' or 'Cc' headers.
+        # Addressing the email to a display name with GMAIL_ADDRESS avoids spam filter penalties
+        # for undisclosed recipients while keeping all subscriber emails completely hidden.
+        msg["To"] = f"Internship Subscribers <{GMAIL_ADDRESS}>"
         msg["Subject"] = subject
 
         msg.attach(MIMEText(html_body, "html"))
 
+        # Send via SMTP envelope BCC.
+        # Batch chunking (up to 50 recipients per envelope) over a single SMTP connection as a scaling safeguard.
+        BATCH_SIZE = 50
         with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
             server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
-            server.sendmail(GMAIL_ADDRESS, recipients, msg.as_string())
+            for i in range(0, len(recipients), BATCH_SIZE):
+                batch = recipients[i : i + BATCH_SIZE]
+                server.sendmail(GMAIL_ADDRESS, batch, msg.as_string())
 
-        logger.info(f"✅ Email notification sent to {', '.join(recipients)}!")
+        logger.info(f"✅ Email notification sent to {len(recipients)} recipient(s) (BCC protected)!")
         return True
 
     except smtplib.SMTPAuthenticationError:
