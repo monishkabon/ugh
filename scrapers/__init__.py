@@ -9,6 +9,7 @@ from .smartrecruiters import SmartRecruitersScraper
 from .workday import WorkdayScraper
 from .itpro import ITProScraper
 from .playwright_scraper import PlaywrightScraper
+from .linkedin import LinkedInScraper
 
 __all__ = [
     "BaseScraper",
@@ -21,4 +22,5 @@ __all__ = [
     "WorkdayScraper",
     "ITProScraper",
     "PlaywrightScraper",
+    "LinkedInScraper",
 ]

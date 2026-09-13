@@ -63,6 +63,7 @@ ROLE_KEYWORDS = [
     "front-end",
     "front end",
     "full stack",
+    "full-stack",
     "fullstack",
     "mobile develop",
     "web develop",
