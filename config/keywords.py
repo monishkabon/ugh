@@ -58,7 +58,6 @@ ROLE_KEYWORDS = [
     "system administrator",
     "qa",
     "quality assurance",
-    # Additional tech roles
     "frontend",
     "front-end",
     "front end",
@@ -142,4 +141,12 @@ ROLE_KEYWORDS = [
     "software testing - automation",
     "requirements engineering",
     "ui/ux engineering",
+    "business analyst",
+    "technical intern",
+    "technical",
+    "software intern",
+    "it intern",
+    "developer intern",
+    "engineering intern",
 ]
+
