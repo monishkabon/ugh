@@ -10,6 +10,9 @@ from .workday import WorkdayScraper
 from .itpro import ITProScraper
 from .playwright_scraper import PlaywrightScraper
 from .linkedin import LinkedInScraper
+from .xpressjobs import XpressJobsScraper
+from .hayleys import HayleysScraper
+from .keells import KeellsScraper
 
 __all__ = [
     "BaseScraper",
@@ -23,4 +26,8 @@ __all__ = [
     "ITProScraper",
     "PlaywrightScraper",
     "LinkedInScraper",
+    "XpressJobsScraper",
+    "HayleysScraper",
+    "KeellsScraper",
 ]
+

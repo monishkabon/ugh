@@ -18,6 +18,9 @@ from scrapers import (
     ITProScraper,
     PlaywrightScraper,
     LinkedInScraper,
+    XpressJobsScraper,
+    HayleysScraper,
+    KeellsScraper,
 )
 
 # Configure logging
@@ -50,6 +53,9 @@ def run_scraper():
         WorkdayScraper(),
         ITProScraper(),
         LinkedInScraper(),
+        XpressJobsScraper(),
+        HayleysScraper(),
+        KeellsScraper(),
     ]
 
     logger.info(f"⚡ Launching {len(http_scrapers)} HTTP/API scrapers in parallel...")
