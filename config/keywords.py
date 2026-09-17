@@ -148,5 +148,7 @@ ROLE_KEYWORDS = [
     "it intern",
     "developer intern",
     "engineering intern",
+    "digitalization",
+    "digital transformation",
 ]
 

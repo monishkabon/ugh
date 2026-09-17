@@ -21,6 +21,8 @@ from scrapers import (
     XpressJobsScraper,
     HayleysScraper,
     KeellsScraper,
+    MasScraper,
+    SoftSoraScraper,
 )
 
 # Configure logging
@@ -56,6 +58,8 @@ def run_scraper():
         XpressJobsScraper(),
         HayleysScraper(),
         KeellsScraper(),
+        MasScraper(),
+        SoftSoraScraper(),
     ]
 
     logger.info(f"⚡ Launching {len(http_scrapers)} HTTP/API scrapers in parallel...")

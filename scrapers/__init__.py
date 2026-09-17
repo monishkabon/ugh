@@ -13,6 +13,8 @@ from .linkedin import LinkedInScraper
 from .xpressjobs import XpressJobsScraper
 from .hayleys import HayleysScraper
 from .keells import KeellsScraper
+from .mas import MasScraper
+from .softsora import SoftSoraScraper
 
 __all__ = [
     "BaseScraper",
@@ -29,5 +31,7 @@ __all__ = [
     "XpressJobsScraper",
     "HayleysScraper",
     "KeellsScraper",
+    "MasScraper",
+    "SoftSoraScraper",
 ]
 

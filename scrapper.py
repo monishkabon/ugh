@@ -9,6 +9,8 @@ from utils.matcher import is_relevant_job, matches_internship, matches_role
 from utils.text import clean_text, generate_job_id
 from services.storage import load_seen_jobs, save_seen_jobs
 from services.notifier import send_email_notification, format_job_message
+from scrapers.mas import MasScraper
+from scrapers.softsora import SoftSoraScraper
 
 # Aliases matching camelCase naming for backward compatibility
 runScraper = run_scraper
