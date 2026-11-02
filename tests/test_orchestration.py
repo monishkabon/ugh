@@ -70,9 +70,10 @@ class TestOrchestration(unittest.TestCase):
 
             # Verify email was triggered for the new job
             mock_send_email.assert_called_once()
-            email_body = mock_send_email.call_args[0][0]
+            email_body, email_subject = mock_send_email.call_args[0]
             self.assertIn("Intern - Digitalization", email_body)
             self.assertIn("MAS Holdings", email_body)
+            self.assertEqual(email_subject, "🔔 1 New Internship(s) Found!")
         finally:
             for p in patches:
                 p.stop()

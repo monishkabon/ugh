@@ -1,6 +1,5 @@
 import time
 import logging
-from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List
 
@@ -109,8 +108,7 @@ def run_scraper():
             logger.info(f"      {job.url}")
 
         html_body = format_job_message(new_jobs)
-        timestamp_str = datetime.now().strftime("%I:%M %p")
-        subject = f"🔔 {len(new_jobs)} New Internship(s) Found! ({timestamp_str})"
+        subject = f"🔔 {len(new_jobs)} New Internship(s) Found!"
         send_email_notification(html_body, subject)
     else:
         logger.info("\n✅ No new internship postings found. Will check again next run.")
