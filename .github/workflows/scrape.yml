@@ -2,10 +2,21 @@ name: Internship Job Scraper
 
 on:
   # Run every hour (at the 17th minute to avoid GitHub's top-of-the-hour queue delays)
+  # and run the weekly personal trend digest every Monday at 03:37 UTC
   schedule:
     - cron: '17 * * * *'
+    - cron: '37 3 * * 1'
   # Allow manual trigger from GitHub UI
   workflow_dispatch:
+    inputs:
+      send_trend_report:
+        description: 'Send weekly personal trend report digest'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 # Prevent concurrent runs from colliding on the state branch
 concurrency:
@@ -51,34 +62,42 @@ jobs:
           pip install -r requirements.txt
           playwright install chromium --with-deps
 
-      - name: Restore seen jobs state
+      - name: Restore scraper state
         run: |
-          # Retrieve seenjobs.txt from the dedicated state branch if it exists
+          # Retrieve seenjobs.txt and job_history.jsonl from the dedicated state branch if they exist
           git fetch origin +state:state 2>/dev/null || true
           git show state:seenjobs.txt > seenjobs.txt 2>/dev/null || touch seenjobs.txt
+          git show state:job_history.jsonl > job_history.jsonl 2>/dev/null || touch job_history.jsonl
           echo "Loaded seen jobs ($(wc -l < seenjobs.txt | tr -d ' ') entries)"
+          echo "Loaded job history ($(wc -l < job_history.jsonl | tr -d ' ') entries)"
 
       - name: Run scraper
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+          TREND_REPORT_EMAIL: ${{ secrets.TREND_REPORT_EMAIL }}
           STRICT_ROLE_MATCH: ${{ secrets.STRICT_ROLE_MATCH }}
+          SEND_TREND_REPORT: ${{ (github.event.schedule == '37 3 * * 1' || github.event.inputs.send_trend_report == 'true') && 'true' || 'false' }}
         run: python main.py
 
-      - name: Persist seen jobs to state branch
+      - name: Persist scraper state to state branch
+        if: ${{ !cancelled() }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          touch seenjobs.txt job_history.jsonl
 
           # Sync state branch from remote if available
           git fetch origin +state:state 2>/dev/null || true
 
           # If state branch doesn't exist locally, initialize it as a clean orphan branch
           if ! git rev-parse --verify state >/dev/null 2>&1; then
-            BLOB=$(git hash-object -w seenjobs.txt)
-            TREE=$(printf "100644 blob %s\tseenjobs.txt\n" "$BLOB" | git mktree)
-            COMMIT=$(git commit-tree "$TREE" -m "Initial state: seen jobs database")
+            BLOB_HISTORY=$(git hash-object -w job_history.jsonl)
+            BLOB_SEEN=$(git hash-object -w seenjobs.txt)
+            TREE=$(printf "100644 blob %s\tjob_history.jsonl\n100644 blob %s\tseenjobs.txt\n" "$BLOB_HISTORY" "$BLOB_SEEN" | git mktree)
+            COMMIT=$(git commit-tree "$TREE" -m "Initial state: seen jobs and trend history")
             git update-ref refs/heads/state "$COMMIT"
           fi
 
@@ -89,9 +108,10 @@ jobs:
           # Use a separate worktree so the main working copy is never dirtied or committed to
           git worktree add ../state-worktree state
           cp seenjobs.txt ../state-worktree/seenjobs.txt
+          cp job_history.jsonl ../state-worktree/job_history.jsonl
           cd ../state-worktree
-          git add -f seenjobs.txt
-          git diff --cached --quiet || (git commit -m "chore: update seen jobs [skip ci]" && git push origin state)
+          git add -f seenjobs.txt job_history.jsonl
+          git diff --cached --quiet || (git commit -m "chore: update scraper state [skip ci]" && git push origin state)
           cd -
           rm -rf ../state-worktree
           git worktree prune
