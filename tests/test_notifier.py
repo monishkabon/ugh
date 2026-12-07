@@ -1,7 +1,17 @@
+from datetime import datetime, timezone
+import email
 import unittest
 from unittest.mock import patch, MagicMock
+
 from models.job import Job
-from services.notifier import format_job_message
+from services.job_history import JobObservation
+from services.notifier import (
+    format_job_message,
+    format_trend_digest_message,
+    send_trend_report_email,
+)
+from services.trend_report import build_trend_report
+from utils.role_categories import ROLE_SOFTWARE_DEV
 
 
 class TestNotifier(unittest.TestCase):
@@ -120,6 +130,72 @@ class TestNotifier(unittest.TestCase):
         with patch("services.notifier.GMAIL_ADDRESS", ""):
             success = send_email_notification("<p>Job Alerts</p>")
             self.assertFalse(success)
+
+    @patch("services.notifier.smtplib.SMTP_SSL")
+    @patch("services.notifier.GMAIL_APP_PASSWORD", "mock_password")
+    @patch("services.notifier.GMAIL_ADDRESS", "sender@gmail.com")
+    @patch("services.notifier.NOTIFY_EMAIL", "list1@example.com, list2@example.com")
+    @patch("services.notifier.TREND_REPORT_EMAIL", "personal@example.com")
+    def test_trend_digest_sent_only_to_personal_recipient_with_attachment(self, mock_smtp_ssl):
+        mock_server = MagicMock()
+        mock_smtp_ssl.return_value.__enter__.return_value = mock_server
+
+        now = datetime(2026, 12, 7, 3, 37, tzinfo=timezone.utc)
+        obs = [
+            JobObservation(
+                job_id="j1",
+                title="Software Intern",
+                company="Acme",
+                url="https://example.com/1",
+                source="Acme",
+                role_category=ROLE_SOFTWARE_DEV,
+                first_seen_at=datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc),
+            )
+        ]
+        report = build_trend_report(obs, reference_time=now)
+
+        success = send_trend_report_email(report)
+        self.assertTrue(success)
+        self.assertEqual(mock_server.sendmail.call_count, 1)
+
+        from_addr, to_addrs, raw_msg = mock_server.sendmail.call_args[0]
+        self.assertEqual(from_addr, "sender@gmail.com")
+        self.assertEqual(to_addrs, ["personal@example.com"])
+        self.assertNotIn("list1@example.com", raw_msg)
+        self.assertNotIn("list2@example.com", raw_msg)
+
+        parsed = email.message_from_string(raw_msg)
+        self.assertEqual(parsed["To"], "personal@example.com")
+        attachments = [
+            part
+            for part in parsed.walk()
+            if part.get_content_disposition() == "attachment"
+        ]
+        self.assertEqual(len(attachments), 1)
+        self.assertEqual(attachments[0].get_filename(), "job-posting-trends.html")
+        attached_html = attachments[0].get_payload(decode=True).decode("utf-8")
+        self.assertIn("<svg", attached_html)
+
+    @patch("services.notifier.smtplib.SMTP_SSL")
+    @patch("services.notifier.GMAIL_APP_PASSWORD", "mock_password")
+    @patch("services.notifier.GMAIL_ADDRESS", "sender@gmail.com")
+    @patch("services.notifier.NOTIFY_EMAIL", "list1@example.com, list2@example.com")
+    def test_trend_digest_fails_without_fallback_when_personal_recipient_missing_or_invalid(
+        self, mock_smtp_ssl
+    ):
+        report = build_trend_report([], reference_time=datetime(2026, 12, 7, 3, 37, tzinfo=timezone.utc))
+
+        for bad_recipient in ("", "not-an-email", "a@example.com, b@example.com"):
+            with self.subTest(recipient=bad_recipient):
+                with patch("services.notifier.TREND_REPORT_EMAIL", bad_recipient):
+                    self.assertFalse(send_trend_report_email(report))
+        mock_smtp_ssl.assert_not_called()
+
+    def test_format_trend_digest_message_empty_state(self):
+        report = build_trend_report([], reference_time=datetime(2026, 12, 7, 3, 37, tzinfo=timezone.utc))
+        body = format_trend_digest_message(report)
+        self.assertIn("No Observation Data Yet", body)
+        self.assertIn("job-posting-trends.html", body)
 
 
 if __name__ == "__main__":
