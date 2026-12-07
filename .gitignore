@@ -3,6 +3,7 @@ venv/
 __pycache__/
 *.pyc
 seenjobs.txt
+job_history.jsonl
 .specify/
 .agents/
 specs/
