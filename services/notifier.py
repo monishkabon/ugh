@@ -148,14 +148,14 @@ def _validate_single_trend_recipient(raw_recipient: Optional[str]) -> Optional[s
 
 
 def format_trend_digest_message(report: TrendReport) -> str:
-    """Format a concise HTML summary email body for the weekly trend digest."""
+    """Format a concise HTML summary email body for the monthly trend digest."""
     generated_label = report.generated_at.strftime("%Y-%m-%d %H:%M UTC")
 
     if report.total_observations == 0 or report.history_start_at is None:
         return f"""
         <div style="font-family:Arial,sans-serif;max-width:680px;margin:0 auto;padding:20px;background:#f8fafc;color:#1e293b;">
             <div style="background:#0f172a;color:#ffffff;padding:20px;border-radius:10px 10px 0 0;">
-                <h1 style="margin:0;font-size:20px;">📊 Weekly Job Posting Trends Digest</h1>
+                <h1 style="margin:0;font-size:20px;">📊 Monthly Job Posting Trends Digest</h1>
                 <p style="margin:6px 0 0;font-size:13px;opacity:0.85;">Generated: {html.escape(generated_label)}</p>
             </div>
             <div style="background:#ffffff;padding:20px;border:1px solid #e2e8f0;border-radius:0 0 10px 10px;">
@@ -199,7 +199,7 @@ def format_trend_digest_message(report: TrendReport) -> str:
     return f"""
     <div style="font-family:Arial,sans-serif;max-width:680px;margin:0 auto;padding:20px;background:#f8fafc;color:#1e293b;">
         <div style="background:#0f172a;color:#ffffff;padding:20px;border-radius:10px 10px 0 0;">
-            <h1 style="margin:0;font-size:20px;">📊 Weekly Job Posting Trends Digest</h1>
+            <h1 style="margin:0;font-size:20px;">📊 Monthly Job Posting Trends Digest</h1>
             <p style="margin:6px 0 0;font-size:13px;opacity:0.85;">
                 Generated: {html.escape(generated_label)} | History starts: {html.escape(history_start_label)}
             </p>
@@ -232,11 +232,11 @@ def format_trend_digest_message(report: TrendReport) -> str:
 def send_trend_report_email(
     report: TrendReport,
     recipient: Optional[str] = None,
-    subject: str = "📊 Weekly Job Posting Trends Digest",
+    subject: str = "📊 Monthly Job Posting Trends Digest",
     attachment_filename: str = "job-posting-trends.html",
 ) -> bool:
     """
-    Send the weekly trend digest and HTML chart attachment ONLY to the dedicated personal recipient.
+    Send the monthly trend digest and HTML chart attachment ONLY to the dedicated personal recipient.
     Never falls back to or reuses NOTIFY_EMAIL.
     """
     if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
@@ -272,7 +272,7 @@ def send_trend_report_email(
             server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
             server.sendmail(GMAIL_ADDRESS, [personal_recipient], msg.as_string())
 
-        logger.info(f"✅ Weekly trend digest sent to personal recipient {personal_recipient}!")
+        logger.info(f"✅ Monthly trend digest sent to personal recipient {personal_recipient}!")
         return True
 
     except smtplib.SMTPAuthenticationError:

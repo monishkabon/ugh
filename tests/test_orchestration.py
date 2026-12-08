@@ -11,7 +11,7 @@ from services.job_history import load_job_history
 
 
 class TestOrchestration(unittest.TestCase):
-    """Integration tests verifying orchestration, history recording, weekly gating, and recipient isolation."""
+    """Integration tests verifying orchestration, history recording, monthly gating, and recipient isolation."""
 
     def _start_scraper_patches(self, mas_jobs=None):
         scraper_classes = [
@@ -97,7 +97,7 @@ class TestOrchestration(unittest.TestCase):
     @patch("main.save_seen_jobs")
     @patch("main.load_seen_jobs", return_value=set())
     @patch("main.PlaywrightScraper")
-    def test_weekly_run_sends_digest_even_with_zero_new_jobs(
+    def test_monthly_run_sends_digest_even_with_zero_new_jobs(
         self,
         mock_playwright_cls,
         _mock_load_seen,
@@ -178,7 +178,8 @@ class TestOrchestration(unittest.TestCase):
             content = handle.read()
 
         self.assertIn("cron: '17 * * * *'", content)
-        self.assertIn("cron: '37 3 * * 1'", content)
+        self.assertIn("cron: '37 3 1 * *'", content)
+        self.assertIn("monthly personal trend report digest", content.lower())
         self.assertIn("TREND_REPORT_EMAIL", content)
         self.assertIn("SEND_TREND_REPORT", content)
         self.assertIn("job_history.jsonl", content)

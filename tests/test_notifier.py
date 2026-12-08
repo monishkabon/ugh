@@ -166,6 +166,8 @@ class TestNotifier(unittest.TestCase):
 
         parsed = email.message_from_string(raw_msg)
         self.assertEqual(parsed["To"], "personal@example.com")
+        subject = str(email.header.make_header(email.header.decode_header(parsed["Subject"])))
+        self.assertIn("Monthly Job Posting Trends Digest", subject)
         attachments = [
             part
             for part in parsed.walk()

@@ -151,14 +151,14 @@ def run_scraper(
         history_ok = False
         logger.error(f"❌ Failed to record trend history: {e}")
 
-    # 7. Send weekly personal trend digest only when scheduled/requested
+    # 7. Send monthly personal trend digest only when scheduled/requested
     trend_ok = True
     if _should_send_trend_report(send_trend_report):
-        logger.info("\n📊 Generating weekly job posting trends digest...")
+        logger.info("\n📊 Generating monthly job posting trends digest...")
         if not history_ok:
             trend_ok = False
             logger.error(
-                "❌ Weekly trend digest aborted: job history could not be read/updated cleanly."
+                "❌ Monthly trend digest aborted: job history could not be read/updated cleanly."
             )
         else:
             try:
@@ -166,10 +166,10 @@ def run_scraper(
                 report = build_trend_report(observations, reference_time=observed_at)
                 trend_ok = send_trend_report_email(report)
                 if not trend_ok:
-                    logger.error("❌ Weekly trend digest email delivery failed.")
+                    logger.error("❌ Monthly trend digest email delivery failed.")
             except (JobHistoryError, TrendReportError, Exception) as e:
                 trend_ok = False
-                logger.error(f"❌ Weekly trend digest failed: {e}")
+                logger.error(f"❌ Monthly trend digest failed: {e}")
 
     total_duration = time.time() - start_time
     logger.info("=" * 60)
@@ -184,7 +184,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--send-trend-report",
         action="store_true",
         default=None,
-        help="Generate and send the weekly personal job posting trends digest.",
+        help="Generate and send the monthly personal job posting trends digest.",
     )
     return parser.parse_args(argv)
 
