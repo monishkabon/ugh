@@ -1,11 +1,22 @@
-import time
-import logging
+import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List
+from datetime import datetime
+import logging
+import os
+import sys
+import time
+from typing import List, Optional
 
+from config.settings import JOB_HISTORY_FILE
 from models.job import Job
+from services.job_history import JobHistoryError, load_job_history, record_job_observations
+from services.notifier import (
+    format_job_message,
+    send_email_notification,
+    send_trend_report_email,
+)
 from services.storage import load_seen_jobs, save_seen_jobs
-from services.notifier import format_job_message, send_email_notification
+from services.trend_report import TrendReportError, build_trend_report
 from scrapers import (
     TopJobsScraper,
     RoosterScraper,
@@ -33,8 +44,18 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def run_scraper():
-    """Main entry point — orchestrates concurrent scrapers, deduplicates, and notifies."""
+def _should_send_trend_report(send_trend_report: Optional[bool]) -> bool:
+    if send_trend_report is not None:
+        return bool(send_trend_report)
+    return os.getenv("SEND_TREND_REPORT", "").strip().lower() in ("1", "true", "yes")
+
+
+def run_scraper(
+    send_trend_report: Optional[bool] = None,
+    history_file: Optional[str] = None,
+    observed_at: Optional[datetime] = None,
+) -> bool:
+    """Main entry point — orchestrates concurrent scrapers, deduplicates, records history, and notifies."""
     start_time = time.time()
     logger.info("=" * 60)
     logger.info("🚀 Starting Internship Job Scraper (Modular & Concurrent)")
@@ -116,11 +137,60 @@ def run_scraper():
     # 5. Persist seen jobs
     save_seen_jobs(seen_jobs)
 
+    # 6. Record first observations for trend history without blocking alerts
+    target_history_file = JOB_HISTORY_FILE if history_file is None else history_file
+    history_ok = True
+    try:
+        new_observations = record_job_observations(
+            all_found_jobs,
+            file_path=target_history_file,
+            observed_at=observed_at,
+        )
+        logger.info(f"📈 Recorded {len(new_observations)} new job observation(s) to trend history.")
+    except JobHistoryError as e:
+        history_ok = False
+        logger.error(f"❌ Failed to record trend history: {e}")
+
+    # 7. Send weekly personal trend digest only when scheduled/requested
+    trend_ok = True
+    if _should_send_trend_report(send_trend_report):
+        logger.info("\n📊 Generating weekly job posting trends digest...")
+        if not history_ok:
+            trend_ok = False
+            logger.error(
+                "❌ Weekly trend digest aborted: job history could not be read/updated cleanly."
+            )
+        else:
+            try:
+                observations = load_job_history(file_path=target_history_file)
+                report = build_trend_report(observations, reference_time=observed_at)
+                trend_ok = send_trend_report_email(report)
+                if not trend_ok:
+                    logger.error("❌ Weekly trend digest email delivery failed.")
+            except (JobHistoryError, TrendReportError, Exception) as e:
+                trend_ok = False
+                logger.error(f"❌ Weekly trend digest failed: {e}")
+
     total_duration = time.time() - start_time
     logger.info("=" * 60)
     logger.info(f"🏁 Finished in {total_duration:.2f}s!")
     logger.info("=" * 60)
+    return history_ok and trend_ok
+
+
+def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run internship job scraper.")
+    parser.add_argument(
+        "--send-trend-report",
+        action="store_true",
+        default=None,
+        help="Generate and send the weekly personal job posting trends digest.",
+    )
+    return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
-    run_scraper()
+    args = _parse_args()
+    ok = run_scraper(send_trend_report=args.send_trend_report)
+    if not ok:
+        sys.exit(1)
