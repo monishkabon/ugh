@@ -6,11 +6,13 @@ load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEEN_JOBS_FILE = os.getenv("SEEN_JOBS_FILE", os.path.join(BASE_DIR, "seenjobs.txt"))
+JOB_HISTORY_FILE = os.getenv("JOB_HISTORY_FILE", os.path.join(BASE_DIR, "job_history.jsonl"))
 
 # Notification credentials
 GMAIL_ADDRESS = os.getenv("GMAIL_ADDRESS", "")
 GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")
 NOTIFY_EMAIL = os.getenv("NOTIFY_EMAIL", "")
+TREND_REPORT_EMAIL = os.getenv("TREND_REPORT_EMAIL", "")
 
 # Matching strictness
 STRICT_ROLE_MATCH = os.getenv("STRICT_ROLE_MATCH", "true").lower() == "true"
