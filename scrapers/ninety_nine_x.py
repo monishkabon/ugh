@@ -3,10 +3,10 @@ import requests
 from bs4 import BeautifulSoup
 from typing import List
 
-from scrapers.base import BaseScraper
+from scrapers.base import BaseScraper, extract_dict_details
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_relevant_job
+from utils.matcher import is_early_career_candidate, is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 
@@ -14,6 +14,7 @@ class NinetyNineXScraper(BaseScraper):
     """Scrapes 99x.io careers page via embedded JSON hydration data."""
 
     URL = "https://99x.io/careers/open-positions"
+    DETAIL_FIELDS = ("description", "requirements", "qualifications", "experience", "summary")
 
     def __init__(self):
         super().__init__("99x")
@@ -21,10 +22,12 @@ class NinetyNineXScraper(BaseScraper):
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_urls = set()
+        detail_fetches = 0
 
         try:
             response = requests.get(self.URL, headers=DEFAULT_HEADERS, timeout=30)
             response.raise_for_status()
+            listing_html = response.text if isinstance(response.text, str) else ""
             soup = BeautifulSoup(response.text, "html.parser")
 
             # Find the React4XP script tags containing job data
@@ -53,6 +56,29 @@ class NinetyNineXScraper(BaseScraper):
                                     source="99x",
                                 )
                             )
+                            continue
+
+                        if not is_early_career_candidate(job_name):
+                            continue
+
+                        inline_details = " ".join(
+                            part for part in (job_intro, extract_dict_details(item, self.DETAIL_FIELDS)) if part
+                        )
+                        details = inline_details
+                        if not details and job_href != self.URL and detail_fetches < self.max_detail_fetches:
+                            detail_fetches += 1
+                            details = self.fetch_detail_text(job_href, listing_html=listing_html)
+
+                        job = self.build_classified_job(
+                            title=job_name,
+                            company="99x",
+                            url=job_href,
+                            source="99x",
+                            details=details,
+                        )
+                        if job:
+                            seen_urls.add(job_href)
+                            found_jobs.append(job)
                 except (json.JSONDecodeError, AttributeError):
                     continue
 

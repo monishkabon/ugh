@@ -1,6 +1,10 @@
 import hashlib
 from dataclasses import dataclass, field
-from typing import Optional
+
+
+ALERT_TYPE_INTERNSHIP = "internship"
+ALERT_TYPE_ENTRY_LEVEL = "entry_level"
+VALID_ALERT_TYPES = frozenset({ALERT_TYPE_INTERNSHIP, ALERT_TYPE_ENTRY_LEVEL})
 
 
 @dataclass
@@ -11,8 +15,13 @@ class Job:
     url: str
     source: str
     job_id: str = field(default="")
+    alert_type: str = field(default=ALERT_TYPE_INTERNSHIP)
 
     def __post_init__(self):
+        if not self.alert_type:
+            self.alert_type = ALERT_TYPE_INTERNSHIP
+        elif self.alert_type not in VALID_ALERT_TYPES:
+            raise ValueError(f"Invalid alert_type: {self.alert_type!r}")
         if not self.job_id:
             self.job_id = self.compute_job_id(self.title, self.company, self.url)
 
@@ -30,4 +39,5 @@ class Job:
             "url": self.url,
             "source": self.source,
             "job_id": self.job_id,
+            "alert_type": self.alert_type,
         }
