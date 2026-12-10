@@ -5,7 +5,7 @@ from typing import List
 from scrapers.base import BaseScraper
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_relevant_job
+from utils.matcher import is_early_career_candidate, is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 
@@ -19,10 +19,12 @@ class ITProScraper(BaseScraper):
 
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
+        detail_fetches = 0
 
         try:
             response = requests.get(self.URL, headers=DEFAULT_HEADERS, timeout=20)
             response.raise_for_status()
+            listing_html = response.text if isinstance(response.text, str) else ""
             soup = BeautifulSoup(response.text, "html.parser")
 
             job_cards = soup.find_all("article", class_="job-card")
@@ -46,6 +48,25 @@ class ITProScraper(BaseScraper):
                                     source="ITPro",
                                 )
                             )
+                            continue
+
+                        if not is_early_career_candidate(title):
+                            continue
+
+                        details = ""
+                        if href != self.URL and detail_fetches < self.max_detail_fetches:
+                            detail_fetches += 1
+                            details = self.fetch_detail_text(href, listing_html=listing_html)
+
+                        job = self.build_classified_job(
+                            title=title,
+                            company=company,
+                            url=href,
+                            source="ITPro",
+                            details=details,
+                        )
+                        if job:
+                            found_jobs.append(job)
                 except Exception as e:
                     self.logger.debug(f"Error parsing ITPro job card: {e}")
 

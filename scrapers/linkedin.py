@@ -1,12 +1,13 @@
 import logging
+import re
 import requests
 from bs4 import BeautifulSoup
 from typing import List, Optional
 
-from scrapers.base import BaseScraper
+from scrapers.base import BaseScraper, extract_html_detail_text
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_relevant_job
+from utils.matcher import is_early_career_candidate, is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 logger = logging.getLogger(__name__)
@@ -15,10 +16,12 @@ logger = logging.getLogger(__name__)
 class LinkedInScraper(BaseScraper):
     """
     Scrapes LinkedIn public job postings for Sri Lanka posted within the last 24 hours.
-    Queries role-matched internship and trainee terms against LinkedIn's guest jobs search endpoint.
+    Queries role-matched internship, trainee, and bounded early-career terms against
+    LinkedIn's guest jobs search endpoint.
     """
 
     SEARCH_API_URL = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+    DETAIL_API_URL = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}"
     DEFAULT_LOCATION = "Sri Lanka"
     # f_TPR=r86400 limits results to postings within the past 24 hours (86,400 seconds)
     TIME_POSTED_RANGE = "r86400"
@@ -43,14 +46,36 @@ class LinkedInScraper(BaseScraper):
         "ui ux intern",
     ]
 
+    DEFAULT_EARLY_CAREER_QUERIES = [
+        "junior software engineer",
+        "associate software engineer",
+        "graduate software engineer",
+        "entry level software engineer",
+        "junior data analyst",
+        "associate qa engineer",
+        "junior devops engineer",
+        "junior cyber security",
+        "junior it support",
+    ]
+
     def __init__(self, location: str = DEFAULT_LOCATION, queries: Optional[List[str]] = None):
         super().__init__("LinkedIn")
         self.location = location
-        self.queries = queries or self.DEFAULT_ROLE_QUERIES
+        self.queries = queries if queries is not None else [
+            *self.DEFAULT_ROLE_QUERIES,
+            *self.DEFAULT_EARLY_CAREER_QUERIES,
+        ]
+
+    def _build_detail_url(self, job_url: str) -> str:
+        match = re.search(r"-(\d+)(?:/)?$", job_url)
+        if match:
+            return self.DETAIL_API_URL.format(job_id=match.group(1))
+        return job_url
 
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_urls = set()
+        detail_fetches = 0
 
         headers = {
             **DEFAULT_HEADERS,
@@ -110,7 +135,6 @@ class LinkedInScraper(BaseScraper):
                     if not clean_url or clean_url in seen_urls:
                         continue
 
-                    # Filter with project role and internship matching rules
                     if is_relevant_job(title):
                         seen_urls.add(clean_url)
                         found_jobs.append(
@@ -121,6 +145,35 @@ class LinkedInScraper(BaseScraper):
                                 source="LinkedIn",
                             )
                         )
+                        continue
+
+                    if not is_early_career_candidate(title):
+                        continue
+
+                    details = ""
+                    if detail_fetches < self.max_detail_fetches:
+                        detail_fetches += 1
+                        details = self.fetch_detail_text(
+                            self._build_detail_url(clean_url),
+                            headers=headers,
+                            listing_html=response.text if isinstance(response.text, str) else "",
+                            session=session,
+                        )
+                    if not details:
+                        snippet = card.find(class_="job-search-card__snippet")
+                        if snippet:
+                            details = extract_html_detail_text(str(snippet))
+
+                    job = self.build_classified_job(
+                        title=title,
+                        company=company,
+                        url=clean_url,
+                        source="LinkedIn",
+                        details=details,
+                    )
+                    if job:
+                        seen_urls.add(clean_url)
+                        found_jobs.append(job)
 
             except requests.RequestException as e:
                 self.logger.warning(f"LinkedIn request failed for query '{query}': {e}")

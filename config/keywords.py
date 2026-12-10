@@ -152,3 +152,46 @@ ROLE_KEYWORDS = [
     "digital transformation",
 ]
 
+EARLY_CAREER_KEYWORDS = [
+    "entry level",
+    "entry-level",
+    "graduate",
+    "fresh graduate",
+    "fresh grad",
+    "new grad",
+    "recent graduate",
+    "trainee",
+    "junior",
+    "jr",
+    "associate",
+    "fresher",
+    "freshers",
+    "early career",
+    "early-career",
+]
+
+SENIOR_MANAGERIAL_KEYWORDS = [
+    "senior",
+    "sr",
+    "lead",
+    "principal",
+    "staff",
+    "manager",
+    "managerial",
+    "director",
+    "head",
+    "chief",
+    "vp",
+    "vice president",
+    "cto",
+    "cio",
+    "ciso",
+    "cfo",
+    "ceo",
+    "supervisor",
+    "superintendent",
+    "mid-level",
+    "mid level",
+    "mid-senior",
+]
+

@@ -6,7 +6,7 @@ from typing import List, Set
 from scrapers.base import BaseScraper
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_relevant_job
+from utils.matcher import is_early_career_candidate, is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 
@@ -26,6 +26,7 @@ class KeellsScraper(BaseScraper):
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_urls: Set[str] = set()
+        detail_fetches = 0
 
         offset = 0
         page_count = 0
@@ -39,6 +40,7 @@ class KeellsScraper(BaseScraper):
 
                 response = requests.get(url, headers=DEFAULT_HEADERS, timeout=25)
                 response.raise_for_status()
+                listing_html = response.text if isinstance(response.text, str) else ""
 
                 soup = BeautifulSoup(response.text, "html.parser")
                 table = soup.find("table")
@@ -58,14 +60,13 @@ class KeellsScraper(BaseScraper):
 
                     raw_title = link.get_text(strip=True)
                     title = clean_text(raw_title)
-                    if not title or not is_relevant_job(title):
+                    if not title:
                         continue
 
                     href = link["href"].strip()
                     job_url = urllib.parse.urljoin(self.BASE_URL, href)
                     if job_url in seen_urls:
                         continue
-                    seen_urls.add(job_url)
 
                     tds = row.find_all("td")
                     department = (
@@ -74,14 +75,36 @@ class KeellsScraper(BaseScraper):
                         else "John Keells Group"
                     )
 
-                    found_jobs.append(
-                        Job(
-                            title=title,
-                            company=department,
-                            url=job_url,
-                            source=self.name,
+                    if is_relevant_job(title):
+                        seen_urls.add(job_url)
+                        found_jobs.append(
+                            Job(
+                                title=title,
+                                company=department,
+                                url=job_url,
+                                source=self.name,
+                            )
                         )
+                        continue
+
+                    if not is_early_career_candidate(title):
+                        continue
+
+                    details = ""
+                    if detail_fetches < self.max_detail_fetches:
+                        detail_fetches += 1
+                        details = self.fetch_detail_text(job_url, listing_html=listing_html)
+
+                    job = self.build_classified_job(
+                        title=title,
+                        company=department,
+                        url=job_url,
+                        source=self.name,
+                        details=details,
                     )
+                    if job:
+                        seen_urls.add(job_url)
+                        found_jobs.append(job)
 
                 offset += 10
                 page_count += 1
