@@ -1,10 +1,10 @@
 import requests
-from typing import List
+from typing import Any, List
 
-from scrapers.base import BaseScraper
-from models.job import Job
+from scrapers.base import BaseScraper, extract_dict_details, extract_html_detail_text
+from models.job import ALERT_TYPE_INTERNSHIP, Job
 from utils.text import clean_text
-from utils.matcher import is_relevant_job
+from utils.matcher import is_early_career_candidate, is_relevant_job, matches_role
 from config.settings import DEFAULT_HEADERS
 
 
@@ -16,11 +16,27 @@ class SmartRecruitersScraper(BaseScraper):
     def __init__(self):
         super().__init__("IFS (SmartRecruiters)")
 
+    @staticmethod
+    def _extract_posting_detail(data: Any) -> str:
+        if not isinstance(data, dict) or "content" in data:
+            return ""
+        parts = [extract_dict_details(data, ("description",))]
+        sections = (data.get("jobAd") or {}).get("sections", {})
+        if isinstance(sections, dict):
+            for sec_name in ("qualifications", "jobDescription", "additionalInformation"):
+                sec = sections.get(sec_name)
+                if isinstance(sec, dict) and isinstance(sec.get("text"), str):
+                    cleaned = extract_html_detail_text(sec["text"])
+                    if cleaned:
+                        parts.append(cleaned)
+        return " ".join(p for p in parts if p)
+
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         offset = 0
         limit = 100
         has_more = True
+        detail_fetches = 0
 
         try:
             while has_more:
@@ -44,10 +60,10 @@ class SmartRecruitersScraper(BaseScraper):
                     if not raw_title or not job_id:
                         continue
 
-                    if is_relevant_job(raw_title):
-                        job_url = f"https://careers.smartrecruiters.com/IFS1/{job_id}"
-                        display_title = f"{raw_title} ({city})" if city else raw_title
+                    job_url = f"https://careers.smartrecruiters.com/IFS1/{job_id}"
+                    display_title = f"{raw_title} ({city})" if city else raw_title
 
+                    if is_relevant_job(raw_title):
                         found_jobs.append(
                             Job(
                                 title=display_title,
@@ -56,6 +72,58 @@ class SmartRecruitersScraper(BaseScraper):
                                 source="IFS (SmartRecruiters)",
                             )
                         )
+                        continue
+
+                    inline_details = extract_dict_details(posting, ("description", "qualifications"))
+                    if "employment type: intern" in inline_details.lower():
+                        if matches_role(raw_title):
+                            found_jobs.append(
+                                Job(
+                                    title=display_title,
+                                    company=company_name,
+                                    url=job_url,
+                                    source="IFS (SmartRecruiters)",
+                                    alert_type=ALERT_TYPE_INTERNSHIP,
+                                )
+                            )
+                        continue
+
+                    if not is_early_career_candidate(raw_title):
+                        continue
+
+                    lower_inline = inline_details.lower()
+                    if any(
+                        disqual in lower_inline
+                        for disqual in (
+                            "experience level: mid-senior",
+                            "experience level: senior",
+                            "experience level: director",
+                            "experience level: executive",
+                        )
+                    ):
+                        continue
+
+                    detail_text = ""
+                    if "jobAd" not in posting and detail_fetches < self.max_detail_fetches:
+                        detail_fetches += 1
+                        detail_text = self.fetch_detail_text(
+                            f"{self.BASE_API_URL}/{job_id}",
+                            json_extractor=self._extract_posting_detail,
+                        )
+                    elif "jobAd" in posting:
+                        detail_text = self._extract_posting_detail(posting)
+
+                    combined_details = " ".join(p for p in (inline_details, detail_text) if p)
+                    job = self.build_classified_job(
+                        title=display_title,
+                        company=company_name,
+                        url=job_url,
+                        source="IFS (SmartRecruiters)",
+                        details=combined_details,
+                        match_title=raw_title,
+                    )
+                    if job:
+                        found_jobs.append(job)
 
                 total_count = data.get("totalFound", 0)
                 offset += limit

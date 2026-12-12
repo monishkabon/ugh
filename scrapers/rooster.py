@@ -1,10 +1,10 @@
 import requests
 from typing import List
 
-from scrapers.base import BaseScraper
+from scrapers.base import BaseScraper, extract_dict_details
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_relevant_job
+from utils.matcher import is_early_career_candidate, is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 
@@ -12,6 +12,15 @@ class RoosterScraper(BaseScraper):
     """Fast REST API scraper for rooster.jobs (replaces heavy Playwright browser)."""
 
     SEARCH_API_URL = "https://api.rooster.jobs/jobSearch/jobs/search"
+    SEARCH_QUERIES = ["intern", "trainee", "graduate", "junior", "associate", "entry level"]
+    DETAIL_FIELDS = (
+        "description",
+        "requirements",
+        "qualifications",
+        "experience",
+        "summary",
+        "job_description",
+    )
 
     def __init__(self):
         super().__init__("Rooster")
@@ -26,8 +35,7 @@ class RoosterScraper(BaseScraper):
             "Referer": "https://rooster.jobs/",
         }
 
-        queries = ["intern", "trainee"]
-        for query in queries:
+        for query in self.SEARCH_QUERIES:
             try:
                 payload = {
                     "query": [query],
@@ -64,6 +72,22 @@ class RoosterScraper(BaseScraper):
                                 source="Rooster",
                             )
                         )
+                        continue
+
+                    if not is_early_career_candidate(title):
+                        continue
+
+                    details = extract_dict_details(item, self.DETAIL_FIELDS)
+                    job = self.build_classified_job(
+                        title=title,
+                        company=company,
+                        url=job_url,
+                        source="Rooster",
+                        details=details,
+                    )
+                    if job:
+                        seen_urls.add(job_url)
+                        found_jobs.append(job)
 
             except requests.RequestException as e:
                 self.logger.error(f"Rooster API scrape failed for query '{query}': {e}")

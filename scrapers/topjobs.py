@@ -6,7 +6,7 @@ from typing import List
 from scrapers.base import BaseScraper
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_relevant_job
+from utils.matcher import is_early_career_candidate, is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 
@@ -23,12 +23,14 @@ class TopJobsScraper(BaseScraper):
 
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
-        seen_titles = set()
+        seen_keys = set()
+        detail_fetches = 0
 
         for category_url in self.CATEGORY_URLS:
             try:
                 response = requests.get(category_url, headers=DEFAULT_HEADERS, timeout=30)
                 response.raise_for_status()
+                listing_html = response.text if isinstance(response.text, str) else ""
                 soup = BeautifulSoup(response.text, "html.parser")
 
                 # TopJobs uses table rows with onclick handlers for job listings
@@ -53,18 +55,43 @@ class TopJobsScraper(BaseScraper):
 
                             title = clean_text(title_tag.get_text()) if title_tag else ""
                             company = clean_text(company_tag.get_text()) if company_tag else "TopJobs Listing"
+                            if not title:
+                                continue
 
-                            if title and is_relevant_job(title):
-                                if title.lower() not in seen_titles:
-                                    seen_titles.add(title.lower())
-                                    found_jobs.append(
-                                        Job(
-                                            title=title,
-                                            company=company,
-                                            url=job_url,
-                                            source="TopJobs",
-                                        )
+                            dedup_key = (title.lower(), company.lower())
+                            if dedup_key in seen_keys:
+                                continue
+
+                            if is_relevant_job(title):
+                                seen_keys.add(dedup_key)
+                                found_jobs.append(
+                                    Job(
+                                        title=title,
+                                        company=company,
+                                        url=job_url,
+                                        source="TopJobs",
                                     )
+                                )
+                                continue
+
+                            if not is_early_career_candidate(title):
+                                continue
+
+                            details = ""
+                            if detail_fetches < self.max_detail_fetches:
+                                detail_fetches += 1
+                                details = self.fetch_detail_text(job_url, listing_html=listing_html)
+
+                            job = self.build_classified_job(
+                                title=title,
+                                company=company,
+                                url=job_url,
+                                source="TopJobs",
+                                details=details,
+                            )
+                            if job:
+                                seen_keys.add(dedup_key)
+                                found_jobs.append(job)
 
             except requests.RequestException as e:
                 self.logger.error(f"TopJobs scrape failed for {category_url}: {e}")
