@@ -3,7 +3,7 @@ from unittest.mock import patch, MagicMock
 import requests
 
 from scrapers.mas import MasScraper
-from models.job import Job
+from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
 
 
 class TestMasScraper(unittest.TestCase):
@@ -183,6 +183,55 @@ class TestMasScraper(unittest.TestCase):
 
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
+
+    @patch("requests.get")
+    def test_scrape_early_career_eligibility_and_internship_precedence(self, mock_get):
+        mock_response = MagicMock(status_code=200)
+        mock_response.json.return_value = {
+            "items": [
+                {
+                    "TotalJobsCount": 5,
+                    "requisitionList": [
+                        {
+                            "Id": 4001,
+                            "Title": "Intern - Digitalization",
+                            "LegalEmployer": "MAS Legato",
+                        },
+                        {
+                            "Id": 4002,
+                            "Title": "Graduate Software Engineer",
+                            "LegalEmployer": "MAS Legato",
+                            "ShortDescriptionStr": "0-2 years of experience required.",
+                        },
+                        {
+                            "Id": 4003,
+                            "Title": "Entry-Level Data Analyst",
+                            "LegalEmployer": "MAS Legato",
+                            "ShortDescriptionStr": "Minimum 3 years experience required.",
+                        },
+                        {
+                            "Id": 4004,
+                            "Title": "Software Engineer",
+                            "LegalEmployer": "MAS Legato",
+                        },
+                        {
+                            "Id": 4005,
+                            "Title": "Senior Software Engineer",
+                            "LegalEmployer": "MAS Legato",
+                            "ShortDescriptionStr": "0-1 years experience.",
+                        },
+                    ],
+                }
+            ]
+        }
+        mock_get.return_value = mock_response
+
+        jobs = self.scraper.scrape()
+        by_title = {j.title: j for j in jobs}
+
+        self.assertEqual(set(by_title.keys()), {"Intern - Digitalization", "Graduate Software Engineer"})
+        self.assertEqual(by_title["Intern - Digitalization"].alert_type, ALERT_TYPE_INTERNSHIP)
+        self.assertEqual(by_title["Graduate Software Engineer"].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 
-from models.job import Job
+from models.job import ALERT_TYPE_ENTRY_LEVEL, Job
 from main import run_scraper
 import scrapers
 from services.job_history import load_job_history
@@ -184,6 +184,71 @@ class TestOrchestration(unittest.TestCase):
         self.assertIn("SEND_TREND_REPORT", content)
         self.assertIn("job_history.jsonl", content)
         self.assertIn("seenjobs.txt", content)
+
+    @patch("main.send_email_notification")
+    @patch("main.save_seen_jobs")
+    @patch("main.load_seen_jobs")
+    @patch("main.PlaywrightScraper")
+    def test_run_scraper_deduplicates_and_alerts_entry_level_jobs(
+        self, mock_playwright_cls, mock_load_seen, mock_save_seen, mock_send_email
+    ):
+        mock_playwright = MagicMock()
+        mock_playwright.name = "Playwright"
+        mock_playwright.scrape.return_value = []
+        mock_playwright_cls.return_value = mock_playwright
+
+        seen_entry_job = Job(
+            title="Junior QA Engineer",
+            company="SeenCorp",
+            url="https://example.com/seen-entry",
+            source="WSO2",
+            alert_type=ALERT_TYPE_ENTRY_LEVEL,
+        )
+        new_entry_job = Job(
+            title="Associate Software Engineer",
+            company="MAS Legato",
+            url="https://egmh.fa.us6.oraclecloud.com/job/99901",
+            source="MAS Holdings",
+            alert_type=ALERT_TYPE_ENTRY_LEVEL,
+        )
+        new_intern_job = Job(
+            title="Intern - Digitalization",
+            company="MAS Holdings",
+            url="https://egmh.fa.us6.oraclecloud.com/job/21399",
+            source="MAS Holdings",
+        )
+        mock_load_seen.return_value = {seen_entry_job.job_id}
+
+        patches = self._start_scraper_patches([seen_entry_job, new_entry_job, new_intern_job])
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                history_path = os.path.join(tmpdir, "job_history.jsonl")
+                with patch("main.send_trend_report_email"):
+                    ok = run_scraper(history_file=history_path)
+
+                self.assertTrue(ok)
+                saved_history = load_job_history(history_path)
+                self.assertEqual(
+                    {obs.job_id for obs in saved_history},
+                    {seen_entry_job.job_id, new_entry_job.job_id, new_intern_job.job_id},
+                )
+
+            saved_seen = mock_save_seen.call_args[0][0]
+            self.assertIn(new_entry_job.job_id, saved_seen)
+            self.assertIn(new_intern_job.job_id, saved_seen)
+
+            mock_send_email.assert_called_once()
+            email_body, email_subject = mock_send_email.call_args[0]
+            self.assertEqual(email_subject, "🔔 1 New Internship(s) & 1 Entry-Level Job(s) Found!")
+            self.assertNotIn("Junior QA Engineer", email_body)
+            self.assertIn("Intern - Digitalization", email_body)
+            self.assertIn("Entry-Level Jobs", email_body)
+            self.assertIn("Associate Software Engineer", email_body)
+            self.assertLess(email_body.index("Intern - Digitalization"), email_body.index("Entry-Level Jobs"))
+            self.assertLess(email_body.index("Entry-Level Jobs"), email_body.index("Associate Software Engineer"))
+        finally:
+            for p in patches:
+                p.stop()
 
 
 if __name__ == "__main__":

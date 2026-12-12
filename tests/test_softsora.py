@@ -3,7 +3,7 @@ from unittest.mock import patch, MagicMock
 import requests
 
 from scrapers.softsora import SoftSoraScraper
-from models.job import Job
+from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
 
 
 class TestSoftSoraScraper(unittest.TestCase):
@@ -122,6 +122,66 @@ class TestSoftSoraScraper(unittest.TestCase):
         mock_get.side_effect = requests.RequestException("Host unreachable")
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
+
+    @patch("requests.get")
+    def test_scrape_rest_api_early_career_filtering(self, mock_get):
+        mock_response = MagicMock(status_code=200)
+        mock_response.json.return_value = [
+            {
+                "id": 201,
+                "title": {"rendered": "Associate Full-Stack Developer"},
+                "link": "https://softsora.com/career/associate-fullstack/",
+                "content": {"rendered": "<p>Ideal for recent graduates with 0-2 years of experience.</p>"},
+            },
+            {
+                "id": 202,
+                "title": {"rendered": "Junior QA Engineer"},
+                "link": "https://softsora.com/career/junior-qa/",
+                "content": {"rendered": "<p>Requires 3+ years of experience.</p>"},
+            },
+            {
+                "id": 203,
+                "title": {"rendered": "Software Engineer"},
+                "link": "https://softsora.com/career/software-engineer/",
+                "content": {"rendered": "<p>Build scalable web applications.</p>"},
+            },
+        ]
+        mock_get.return_value = mock_response
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].title, "Associate Full-Stack Developer")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_scrape_html_fallback_early_career_with_detail_page(self, mock_get):
+        rest_resp = MagicMock(status_code=404)
+        rest_resp.raise_for_status.side_effect = requests.HTTPError("404 Not Found")
+
+        html_resp = MagicMock(
+            status_code=200,
+            text="""
+            <html><body>
+                <div class="elementor-widget-loop-grid">
+                    <div class="elementor-loop-item">
+                        <h3><a href="https://softsora.com/career/junior-backend/">Junior Backend Developer</a></h3>
+                    </div>
+                    <div class="elementor-loop-item">
+                        <h3><a href="https://softsora.com/career/entry-web/">Entry-Level Web Developer</a></h3>
+                    </div>
+                </div>
+            </body></html>
+            """,
+        )
+        detail_ok = MagicMock(status_code=200, text="<main><p>0-1 years experience required.</p></main>")
+        detail_reject = MagicMock(status_code=200, text="<main><p>More than 2 years of experience.</p></main>")
+
+        mock_get.side_effect = [rest_resp, html_resp, detail_ok, detail_reject]
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].title, "Junior Backend Developer")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
 
 if __name__ == "__main__":
