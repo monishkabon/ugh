@@ -13,7 +13,7 @@ from config.settings import (
     NOTIFY_EMAIL,
     TREND_REPORT_EMAIL,
 )
-from models.job import Job
+from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
 from services.trend_report import (
     ALL_CATEGORIES_KEY,
     TrendReport,
@@ -26,20 +26,63 @@ logger = logging.getLogger(__name__)
 _SINGLE_EMAIL_RE = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
 
 
-def format_job_message(new_jobs: List[Union[Job, dict]]) -> str:
-    """Format matched jobs into an HTML email body."""
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+def _extract_job_fields(job: Union[Job, dict]) -> tuple[str, str, str, str, str]:
+    """Extract (title, company, url, source, alert_type) from a Job or dict."""
+    if isinstance(job, Job):
+        return (
+            (job.title or "").strip(),
+            (job.company or "").strip(),
+            (job.url or "").strip(),
+            (job.source or "").strip(),
+            job.alert_type or ALERT_TYPE_INTERNSHIP,
+        )
+    return (
+        str(job.get("title", "") or "").strip(),
+        str(job.get("company", "") or "").strip(),
+        str(job.get("url", "") or "").strip(),
+        str(job.get("source", "") or "").strip(),
+        str(job.get("alert_type", ALERT_TYPE_INTERNSHIP) or ALERT_TYPE_INTERNSHIP),
+    )
 
+
+def _partition_jobs(
+    new_jobs: List[Union[Job, dict]],
+) -> tuple[List[tuple[str, str, str, str]], List[tuple[str, str, str, str]]]:
+    """Group valid jobs into deduplicated (internships, entry_level) lists with internship precedence."""
+    parsed_items = []
+    for job in new_jobs:
+        title, company, url, source, alert_type = _extract_job_fields(job)
+        if not title or not url:
+            continue
+        identity = Job.compute_job_id(title, company, url)
+        parsed_items.append((identity, title, company, url, source, alert_type))
+
+    internships: List[tuple[str, str, str, str]] = []
+    internship_ids: set[str] = set()
+    for identity, title, company, url, source, alert_type in parsed_items:
+        if alert_type != ALERT_TYPE_ENTRY_LEVEL and identity not in internship_ids:
+            internship_ids.add(identity)
+            internships.append((title, company, url, source))
+
+    entry_level: List[tuple[str, str, str, str]] = []
+    entry_ids: set[str] = set()
+    for identity, title, company, url, source, alert_type in parsed_items:
+        if (
+            alert_type == ALERT_TYPE_ENTRY_LEVEL
+            and identity not in internship_ids
+            and identity not in entry_ids
+        ):
+            entry_ids.add(identity)
+            entry_level.append((title, company, url, source))
+
+    return internships, entry_level
+
+
+def _render_job_table(rows_data: List[tuple[str, str, str, str]]) -> str:
+    """Render an HTML table for a list of (title, company, url, source) tuples."""
     job_rows = ""
-    for i, job in enumerate(new_jobs, 1):
-        # Support both Job objects and dictionaries
-        title = job.title if isinstance(job, Job) else job.get("title", "")
-        company = job.company if isinstance(job, Job) else job.get("company", "")
-        url = job.url if isinstance(job, Job) else job.get("url", "")
-        source = job.source if isinstance(job, Job) else job.get("source", "")
-
+    for i, (title, company, url, source) in enumerate(rows_data, 1):
         display_company = f" @ {company}" if company and company != source else ""
-
         job_rows += f"""
         <tr style="border-bottom: 1px solid #e0e0e0;">
             <td style="padding: 12px 8px; font-weight: bold; color: #1a1a2e; width: 30px;">{i}</td>
@@ -52,17 +95,7 @@ def format_job_message(new_jobs: List[Union[Job, dict]]) -> str:
             <td style="padding: 12px 8px; color: #555;">{source}</td>
         </tr>"""
 
-    html_body = f"""
-    <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 650px; margin: 0 auto; background: #f8f9fa; padding: 20px; border-radius: 12px;">
-        <div style="color: #d32f2f; font-size: 11px; line-height: 1.5; text-align: center; margin-bottom: 12px; padding: 8px 14px; background-color: #fef2f2; border: 1px solid #fee2e2; border-radius: 6px;">
-            ⚠️ <strong>Disclaimer / Scam Warning:</strong> Legitimate employers will never ask for payment, registration fees, or sensitive financial information during the hiring process. Always verify job postings independently and stay cautious of fraudulent offers. beware besafe :)
-        </div>
-        <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 24px; border-radius: 10px 10px 0 0; text-align: center;">
-            <h1 style="margin: 0; font-size: 22px;">🔔 Internship Alert</h1>
-            <p style="margin: 8px 0 0; opacity: 0.9; font-size: 14px;">{timestamp}</p>
-        </div>
-        <div style="background: white; padding: 24px; border-radius: 0 0 10px 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.08);">
-            <p style="color: #333; font-size: 16px; margin-top: 0;">Found <strong>{len(new_jobs)}</strong> new internship posting(s):</p>
+    return f"""
             <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
                 <thead>
                     <tr style="background: #f1f3f5; text-align: left;">
@@ -74,7 +107,41 @@ def format_job_message(new_jobs: List[Union[Job, dict]]) -> str:
                 <tbody>
                     {job_rows}
                 </tbody>
-            </table>
+            </table>"""
+
+
+def format_job_message(new_jobs: List[Union[Job, dict]]) -> str:
+    """Format matched jobs into an HTML email body."""
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    internships, entry_level = _partition_jobs(new_jobs)
+
+    internship_section = (
+        f'<p style="color: #333; font-size: 16px; margin-top: 0;">Found <strong>{len(internships)}</strong> new internship posting(s):</p>'
+        + (_render_job_table(internships) if internships else '<p style="color: #666; font-size: 14px; margin-top: 0;">No new internship postings found in this run.</p>')
+    )
+
+    entry_level_body = (
+        f'<p style="color: #333; font-size: 15px; margin-top: 0;">Found <strong>{len(entry_level)}</strong> new entry-level job posting(s):</p>'
+        + _render_job_table(entry_level)
+        if entry_level
+        else '<p style="color: #666; font-size: 14px; margin-top: 0;">No matching entry-level jobs found in this run.</p>'
+    )
+    entry_level_section = f"""
+            <h2 style="margin: 24px 0 8px; font-size: 18px; color: #1a1a2e; border-top: 1px solid #e0e0e0; padding-top: 18px;">💼 Entry-Level Jobs</h2>
+            {entry_level_body}"""
+
+    html_body = f"""
+    <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 650px; margin: 0 auto; background: #f8f9fa; padding: 20px; border-radius: 12px;">
+        <div style="color: #d32f2f; font-size: 11px; line-height: 1.5; text-align: center; margin-bottom: 12px; padding: 8px 14px; background-color: #fef2f2; border: 1px solid #fee2e2; border-radius: 6px;">
+            ⚠️ <strong>Disclaimer / Scam Warning:</strong> Legitimate employers will never ask for payment, registration fees, or sensitive financial information during the hiring process. Always verify job postings independently and stay cautious of fraudulent offers. beware besafe :)
+        </div>
+        <div style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 24px; border-radius: 10px 10px 0 0; text-align: center;">
+            <h1 style="margin: 0; font-size: 22px;">🔔 Internship Alert</h1>
+            <p style="margin: 8px 0 0; opacity: 0.9; font-size: 14px;">{timestamp}</p>
+        </div>
+        <div style="background: white; padding: 24px; border-radius: 0 0 10px 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.08);">
+            {internship_section}
+            {entry_level_section}
             <p style="color: #888; font-size: 13px; margin-top: 20px; text-align: center;">Good luck with your applications! 🍀</p>
         </div>
     </div>

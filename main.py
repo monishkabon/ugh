@@ -8,7 +8,7 @@ import time
 from typing import List, Optional
 
 from config.settings import JOB_HISTORY_FILE
-from models.job import Job
+from models.job import ALERT_TYPE_ENTRY_LEVEL, Job
 from services.job_history import JobHistoryError, load_job_history, record_job_observations
 from services.notifier import (
     format_job_message,
@@ -110,10 +110,14 @@ def run_scraper(
         logger.error(f"  ✗ Browser scraper failed: {e}")
     logger.info(f"🌐 Browser scraping completed in {time.time() - browser_start:.2f}s")
 
-    # 3. Deduplicate and detect new jobs
+    # 3. Deduplicate and detect new jobs (process internships first so internship classification wins)
     logger.info("\n🔍 Processing and deduplicating results...")
+    prioritized_jobs = sorted(
+        all_found_jobs,
+        key=lambda job: 1 if job.alert_type == ALERT_TYPE_ENTRY_LEVEL else 0,
+    )
     new_jobs: List[Job] = []
-    for job in all_found_jobs:
+    for job in prioritized_jobs:
         if job.job_id not in seen_jobs:
             new_jobs.append(job)
             seen_jobs.add(job.job_id)
@@ -129,10 +133,17 @@ def run_scraper(
             logger.info(f"      {job.url}")
 
         html_body = format_job_message(new_jobs)
-        subject = f"🔔 {len(new_jobs)} New Internship(s) Found!"
+        entry_count = sum(1 for job in new_jobs if job.alert_type == ALERT_TYPE_ENTRY_LEVEL)
+        intern_count = len(new_jobs) - entry_count
+        if entry_count == 0:
+            subject = f"🔔 {len(new_jobs)} New Internship(s) Found!"
+        elif intern_count == 0:
+            subject = f"🔔 {entry_count} New Entry-Level Job(s) Found!"
+        else:
+            subject = f"🔔 {intern_count} New Internship(s) & {entry_count} Entry-Level Job(s) Found!"
         send_email_notification(html_body, subject)
     else:
-        logger.info("\n✅ No new internship postings found. Will check again next run.")
+        logger.info("\n✅ No new internship or entry-level postings found. Will check again next run.")
 
     # 5. Persist seen jobs
     save_seen_jobs(seen_jobs)
