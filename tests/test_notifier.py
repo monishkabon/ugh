@@ -3,7 +3,7 @@ import email
 import unittest
 from unittest.mock import patch, MagicMock
 
-from models.job import Job
+from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
 from services.job_history import JobObservation
 from services.notifier import (
     format_job_message,
@@ -51,6 +51,76 @@ class TestNotifier(unittest.TestCase):
         html = format_job_message([job_dict])
         self.assertIn("Disclaimer / Scam Warning:", html)
         self.assertIn("Data Science Intern", html)
+
+    def test_format_job_message_renders_entry_level_section_below_internships(self):
+        internship = Job(
+            title="Software Engineering Intern",
+            company="WSO2",
+            url="https://wso2.com/careers/intern-1",
+            source="WSO2",
+        )
+        entry_job = Job(
+            title="Associate Software Engineer",
+            company="Sysco LABS",
+            url="https://careers.sysco.com/job/2",
+            source="Sysco LABS (Workday)",
+            alert_type=ALERT_TYPE_ENTRY_LEVEL,
+        )
+        duplicate_as_entry = Job(
+            title="Software Engineering Intern",
+            company="WSO2",
+            url="https://wso2.com/careers/intern-1",
+            source="WSO2",
+            alert_type=ALERT_TYPE_ENTRY_LEVEL,
+        )
+        incomplete_entry = Job(
+            title="Junior QA Engineer",
+            company="Acme",
+            url="",
+            source="Acme",
+            alert_type=ALERT_TYPE_ENTRY_LEVEL,
+        )
+
+        html = format_job_message([internship, entry_job, duplicate_as_entry, incomplete_entry])
+
+        self.assertIn("Found <strong>1</strong> new internship posting(s):", html)
+        self.assertIn("Entry-Level Jobs", html)
+        self.assertIn("Found <strong>1</strong> new entry-level job posting(s):", html)
+
+        # Verify section ordering: internships appear before entry-level section and its listings
+        intern_pos = html.index("Software Engineering Intern")
+        entry_heading_pos = html.index("Entry-Level Jobs")
+        entry_title_pos = html.index("Associate Software Engineer")
+        self.assertLess(intern_pos, entry_heading_pos)
+        self.assertLess(entry_heading_pos, entry_title_pos)
+
+        # Verify entry-level details: title, company, source, direct link
+        self.assertIn("Sysco LABS", html)
+        self.assertIn("Sysco LABS (Workday)", html)
+        self.assertIn("https://careers.sysco.com/job/2", html)
+
+        # Internship should appear only once (not duplicated in entry-level) and incomplete excluded
+        self.assertEqual(html.count("Software Engineering Intern"), 1)
+        self.assertNotIn("Junior QA Engineer", html)
+
+    def test_format_job_message_renders_empty_entry_level_section_when_no_matches(self):
+        internship = Job(
+            title="Software Engineering Intern",
+            company="WSO2",
+            url="https://wso2.com/careers/intern-1",
+            source="WSO2",
+        )
+
+        html = format_job_message([internship])
+
+        self.assertIn("Found <strong>1</strong> new internship posting(s):", html)
+        self.assertIn("Entry-Level Jobs", html)
+        self.assertIn("No matching entry-level jobs found in this run.", html)
+        self.assertLess(html.index("Software Engineering Intern"), html.index("Entry-Level Jobs"))
+        self.assertLess(
+            html.index("Entry-Level Jobs"),
+            html.index("No matching entry-level jobs found in this run."),
+        )
 
     @patch("services.notifier.smtplib.SMTP_SSL")
     @patch("services.notifier.GMAIL_APP_PASSWORD", "mock_password")

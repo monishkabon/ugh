@@ -5,7 +5,7 @@ import requests
 from scrapers.xpressjobs import XpressJobsScraper
 from scrapers.hayleys import HayleysScraper
 from scrapers.keells import KeellsScraper
-from models.job import Job
+from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
 
 
 class TestXpressJobsScraper(unittest.TestCase):
@@ -75,6 +75,62 @@ class TestXpressJobsScraper(unittest.TestCase):
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
+    @patch("requests.get")
+    def test_scrape_entry_level_qualification_and_exclusions(self, mock_get):
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = [
+            {
+                "jobId": 3001,
+                "jobTitle": "Associate Software Engineer",
+                "organizationName": "CloudWorks",
+                "description": "0-2 years of experience required.",
+            },
+            {
+                "jobId": 3002,
+                "jobTitle": "Data Analyst",
+                "organizationName": "InsightLab",
+                "description": "Fresh graduates with 1 year experience welcome.",
+            },
+            {
+                "jobId": 3003,
+                "jobTitle": "Entry-Level QA Engineer",
+                "organizationName": "QualityCo",
+                "description": "Minimum 3 years experience required.",
+            },
+            {
+                "jobId": 3004,
+                "jobTitle": "Software Engineer",
+                "organizationName": "OpaqueCo",
+                "description": "Build web platforms.",
+            },
+            {
+                "jobId": 3005,
+                "jobTitle": "Junior Accountant",
+                "organizationName": "LedgerCo",
+                "description": "0-1 years experience.",
+            },
+            {
+                "jobId": 3006,
+                "jobTitle": "Trainee Software Engineer",
+                "organizationName": "TrainCo",
+                "description": "Entry-level training.",
+            },
+        ]
+        mock_get.return_value = mock_response
+
+        jobs = self.scraper.scrape()
+        by_title = {j.title: j for j in jobs}
+
+        self.assertEqual(set(by_title.keys()), {
+            "Associate Software Engineer",
+            "Data Analyst",
+            "Trainee Software Engineer",
+        })
+        self.assertEqual(by_title["Associate Software Engineer"].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+        self.assertEqual(by_title["Data Analyst"].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+        self.assertEqual(by_title["Trainee Software Engineer"].alert_type, ALERT_TYPE_INTERNSHIP)
+
 
 class TestHayleysScraper(unittest.TestCase):
     """Test suite for HayleysScraper."""
@@ -135,6 +191,54 @@ class TestHayleysScraper(unittest.TestCase):
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
+    @patch("requests.get")
+    def test_scrape_entry_level_and_experience_filtering(self, mock_get):
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {
+            "items": [
+                {
+                    "TotalJobsCount": 5,
+                    "requisitionList": [
+                        {
+                            "Id": "601",
+                            "Title": "Junior Software Engineer",
+                            "LegalEmployer": "Hayleys IT",
+                            "ShortDescriptionStr": "0-1 years of experience.",
+                        },
+                        {
+                            "Id": "602",
+                            "Title": "IT Support Specialist",
+                            "LegalEmployer": "Hayleys Business Solutions",
+                            "ExternalDescriptionStr": "Ideal for recent graduates with up to 2 years experience.",
+                        },
+                        {
+                            "Id": "603",
+                            "Title": "Associate Data Analyst",
+                            "LegalEmployer": "Hayleys Advantis",
+                            "ShortDescriptionStr": "Requires at least 4 years of experience.",
+                        },
+                        {
+                            "Id": "604",
+                            "Title": "Senior Software Engineer",
+                            "LegalEmployer": "Hayleys IT",
+                            "ShortDescriptionStr": "1 year experience.",
+                        },
+                        {
+                            "Id": "605",
+                            "Title": "Software Engineer",
+                            "LegalEmployer": "Hayleys IT",
+                        },
+                    ],
+                }
+            ]
+        }
+        mock_get.return_value = mock_response
+
+        jobs = self.scraper.scrape()
+        self.assertEqual([j.title for j in jobs], ["Junior Software Engineer", "IT Support Specialist"])
+        self.assertTrue(all(j.alert_type == ALERT_TYPE_ENTRY_LEVEL for j in jobs))
+
 
 class TestKeellsScraper(unittest.TestCase):
     """Test suite for KeellsScraper."""
@@ -193,6 +297,56 @@ class TestKeellsScraper(unittest.TestCase):
         mock_get.side_effect = requests.RequestException("Connection error")
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
+
+    @patch("requests.get")
+    def test_scrape_entry_level_with_detail_page_and_error_isolation(self, mock_get):
+        list_html = """
+        <html>
+            <body>
+                <table class="searchResults">
+                    <tr><th>Title</th><th>Location</th><th>Department</th></tr>
+                    <tr>
+                        <td><a href="/JohnKeellsIT/job/Colombo-Associate-Business-Analyst/111/">Associate Business Analyst</a></td>
+                        <td>Colombo, LK</td>
+                        <td>John Keells IT</td>
+                    </tr>
+                    <tr>
+                        <td><a href="/JohnKeellsIT/job/Colombo-Junior-Software-Engineer/222/">Junior Software Engineer</a></td>
+                        <td>Colombo, LK</td>
+                        <td>John Keells IT</td>
+                    </tr>
+                    <tr>
+                        <td><a href="/JohnKeellsIT/job/Colombo-Software-Engineer/333/">Software Engineer</a></td>
+                        <td>Colombo, LK</td>
+                        <td>John Keells IT</td>
+                    </tr>
+                </table>
+            </body>
+        </html>
+        """
+        list_resp = MagicMock(status_code=200, text=list_html)
+        detail_eligible = MagicMock(
+            status_code=200,
+            text="<main><p>Suitable for recent graduates, 0-2 years of experience.</p></main>",
+        )
+        detail_over_exp = MagicMock(
+            status_code=200,
+            text="<main><p>Requires 3-5 years of experience.</p></main>",
+        )
+        empty_resp = MagicMock(status_code=200, text="<html><body></body></html>")
+
+        mock_get.side_effect = [
+            list_resp,
+            detail_eligible,
+            detail_over_exp,
+            requests.RequestException("Detail timeout"),
+            empty_resp,
+        ]
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].title, "Associate Business Analyst")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ from unittest.mock import patch, MagicMock
 import requests
 
 from scrapers.linkedin import LinkedInScraper
-from models.job import Job
+from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
 
 
 SAMPLE_HTML_RESPONSE = """
@@ -147,6 +147,124 @@ class TestLinkedInScraper(unittest.TestCase):
         jobs = scraper.scrape()
 
         self.assertEqual(jobs, [])
+
+    @patch("scrapers.linkedin.requests.Session")
+    def test_scrape_early_career_filtering_and_detail_inspection(self, mock_session_cls):
+        search_html = """
+        <ul class="jobs-search__results-list">
+            <li>
+                <div class="base-card">
+                    <a class="base-card__full-link" href="https://lk.linkedin.com/jobs/view/junior-software-engineer-101?trk=a">
+                        <span class="sr-only">Junior Software Engineer</span>
+                    </a>
+                    <div class="base-search-card__info">
+                        <h3 class="base-search-card__title">Junior Software Engineer</h3>
+                        <h4 class="base-search-card__subtitle">Alpha Tech</h4>
+                    </div>
+                </div>
+            </li>
+            <li>
+                <div class="base-card">
+                    <a class="base-card__full-link" href="https://lk.linkedin.com/jobs/view/entry-level-data-analyst-102?trk=b">
+                        <span class="sr-only">Entry-Level Data Analyst</span>
+                    </a>
+                    <div class="base-search-card__info">
+                        <h3 class="base-search-card__title">Entry-Level Data Analyst</h3>
+                        <h4 class="base-search-card__subtitle">Beta Corp</h4>
+                    </div>
+                </div>
+            </li>
+            <li>
+                <div class="base-card">
+                    <a class="base-card__full-link" href="https://lk.linkedin.com/jobs/view/software-engineer-103?trk=c">
+                        <span class="sr-only">Software Engineer</span>
+                    </a>
+                    <div class="base-search-card__info">
+                        <h3 class="base-search-card__title">Software Engineer</h3>
+                        <h4 class="base-search-card__subtitle">Gamma Systems</h4>
+                    </div>
+                </div>
+            </li>
+            <li>
+                <div class="base-card">
+                    <a class="base-card__full-link" href="https://lk.linkedin.com/jobs/view/junior-hr-coordinator-104?trk=d">
+                        <span class="sr-only">Junior HR Coordinator</span>
+                    </a>
+                    <div class="base-search-card__info">
+                        <h3 class="base-search-card__title">Junior HR Coordinator</h3>
+                        <h4 class="base-search-card__subtitle">Delta HR</h4>
+                    </div>
+                </div>
+            </li>
+        </ul>
+        """
+        search_resp = MagicMock(status_code=200, text=search_html)
+        detail_101 = MagicMock(
+            status_code=200,
+            text='<div class="description__text">Seniority level: Entry level. 0-2 years of experience required.</div>',
+        )
+        detail_102 = MagicMock(
+            status_code=200,
+            text='<div class="description__text">Minimum 3 years of experience required.</div>',
+        )
+        detail_103 = MagicMock(
+            status_code=200,
+            text='<div class="description__text">Build enterprise applications in Colombo.</div>',
+        )
+
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        mock_session.get.side_effect = [search_resp, detail_101, detail_102, detail_103]
+
+        scraper = LinkedInScraper(location="Sri Lanka", queries=["junior software engineer"])
+        jobs = scraper.scrape()
+
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].title, "Junior Software Engineer")
+        self.assertEqual(jobs[0].company, "Alpha Tech")
+        self.assertEqual(jobs[0].url, "https://lk.linkedin.com/jobs/view/junior-software-engineer-101")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("scrapers.linkedin.requests.Session")
+    def test_default_queries_include_early_career_and_detail_error_isolated(self, mock_session_cls):
+        default_scraper = LinkedInScraper()
+        self.assertTrue(any("intern" in q for q in default_scraper.queries))
+        self.assertTrue(
+            any(term in q for q in default_scraper.queries for term in ("junior", "associate", "graduate", "entry"))
+        )
+
+        search_html = """
+        <ul class="jobs-search__results-list">
+            <li>
+                <div class="base-card">
+                    <a class="base-card__full-link" href="https://lk.linkedin.com/jobs/view/graduate-qa-engineer-201">Graduate QA Engineer</a>
+                    <h3>Graduate QA Engineer</h3>
+                    <h4>Verify Ltd</h4>
+                </div>
+            </li>
+            <li>
+                <div class="base-card">
+                    <a class="base-card__full-link" href="https://lk.linkedin.com/jobs/view/qa-engineer-202">QA Engineer</a>
+                    <h3>QA Engineer</h3>
+                    <h4>Verify Ltd</h4>
+                </div>
+            </li>
+        </ul>
+        """
+        search_resp = MagicMock(status_code=200, text=search_html)
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        mock_session.get.side_effect = [
+            search_resp,
+            requests.RequestException("Detail timeout"),
+            requests.RequestException("Detail timeout"),
+        ]
+
+        scraper = LinkedInScraper(location="Sri Lanka", queries=["graduate qa"])
+        jobs = scraper.scrape()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].title, "Graduate QA Engineer")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
 
 if __name__ == "__main__":
