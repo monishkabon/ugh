@@ -1,14 +1,13 @@
 import html
-import logging
 import urllib.parse
 from typing import List, Set
 import requests
 from bs4 import BeautifulSoup
 
-from scrapers.base import BaseScraper
+from scrapers.base import BaseScraper, extract_dict_details
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_relevant_job
+from utils.matcher import is_early_career_candidate, is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 
@@ -24,9 +23,54 @@ class SoftSoraScraper(BaseScraper):
     def __init__(self):
         super().__init__("SoftSora")
 
+    def _evaluate_candidate(
+        self,
+        title: str,
+        job_url: str,
+        inline_details: str,
+        listing_html: str,
+        seen_urls: Set[str],
+        found_jobs: List[Job],
+        detail_state: dict,
+    ) -> None:
+        if not title or not job_url or job_url in seen_urls:
+            return
+
+        if is_relevant_job(title):
+            seen_urls.add(job_url)
+            found_jobs.append(
+                Job(
+                    title=title,
+                    company="SoftSora",
+                    url=job_url,
+                    source=self.name,
+                )
+            )
+            return
+
+        if not is_early_career_candidate(title):
+            return
+
+        details = inline_details
+        if not details and job_url != self.CAREERS_PAGE_URL and detail_state["count"] < self.max_detail_fetches:
+            detail_state["count"] += 1
+            details = self.fetch_detail_text(job_url, listing_html=listing_html)
+
+        job = self.build_classified_job(
+            title=title,
+            company="SoftSora",
+            url=job_url,
+            source=self.name,
+            details=details,
+        )
+        if job:
+            seen_urls.add(job_url)
+            found_jobs.append(job)
+
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_urls: Set[str] = set()
+        detail_state = {"count": 0}
 
         # Tier 1: Try WordPress REST API custom post type endpoint
         try:
@@ -44,21 +88,16 @@ class SoftSoraScraper(BaseScraper):
                     for post in posts:
                         raw_title = post.get("title", {}).get("rendered", "")
                         title = clean_text(html.unescape(raw_title))
-                        if not title or not is_relevant_job(title):
-                            continue
-
                         job_url = post.get("link", "").strip()
-                        if not job_url or job_url in seen_urls:
-                            continue
-                        seen_urls.add(job_url)
-
-                        found_jobs.append(
-                            Job(
-                                title=title,
-                                company="SoftSora",
-                                url=job_url,
-                                source=self.name,
-                            )
+                        inline_details = extract_dict_details(post, ("content", "excerpt"))
+                        self._evaluate_candidate(
+                            title,
+                            job_url,
+                            inline_details,
+                            "",
+                            seen_urls,
+                            found_jobs,
+                            detail_state,
                         )
 
                     return found_jobs
@@ -71,6 +110,7 @@ class SoftSoraScraper(BaseScraper):
         try:
             response = requests.get(self.CAREERS_PAGE_URL, headers=DEFAULT_HEADERS, timeout=20)
             response.raise_for_status()
+            listing_html = response.text if isinstance(response.text, str) else ""
 
             soup = BeautifulSoup(response.text, "html.parser")
 
@@ -90,22 +130,16 @@ class SoftSoraScraper(BaseScraper):
 
                 raw_title = title_elem.get_text(strip=True)
                 title = clean_text(html.unescape(raw_title))
-                if not title or not is_relevant_job(title):
-                    continue
-
                 href = link_elem["href"].strip()
                 job_url = urllib.parse.urljoin(self.CAREERS_PAGE_URL, href)
-                if job_url in seen_urls:
-                    continue
-                seen_urls.add(job_url)
-
-                found_jobs.append(
-                    Job(
-                        title=title,
-                        company="SoftSora",
-                        url=job_url,
-                        source=self.name,
-                    )
+                self._evaluate_candidate(
+                    title,
+                    job_url,
+                    "",
+                    listing_html,
+                    seen_urls,
+                    found_jobs,
+                    detail_state,
                 )
 
         except requests.RequestException as e:

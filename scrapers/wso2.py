@@ -6,7 +6,7 @@ from typing import List
 from scrapers.base import BaseScraper
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_relevant_job
+from utils.matcher import is_early_career_candidate, is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 
@@ -21,10 +21,12 @@ class WSO2Scraper(BaseScraper):
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_urls = set()
+        detail_fetches = 0
 
         try:
             response = requests.get(self.URL, headers=DEFAULT_HEADERS, timeout=20)
             response.raise_for_status()
+            listing_html = response.text if isinstance(response.text, str) else ""
             soup = BeautifulSoup(response.text, "html.parser")
 
             # Look for job links (/careers/<id>/...)
@@ -39,10 +41,11 @@ class WSO2Scraper(BaseScraper):
 
                 # Title is typically in h5 inside pd-card, or direct text
                 title_tag = a.find("h5")
-                title = clean_text(title_tag.get_text()) if title_tag else clean_text(a.get_text())
-                if not title or len(title) > 200:
+                raw_title = clean_text(title_tag.get_text()) if title_tag else clean_text(a.get_text())
+                if not raw_title or len(raw_title) > 200:
                     continue
 
+                title = raw_title
                 # Optional location tag
                 location_tag = a.find("span", class_="cCountry")
                 if location_tag:
@@ -50,7 +53,7 @@ class WSO2Scraper(BaseScraper):
                     if loc and loc not in title:
                         title = f"{title} ({loc})"
 
-                if is_relevant_job(title):
+                if is_relevant_job(raw_title):
                     seen_urls.add(full_url)
                     found_jobs.append(
                         Job(
@@ -60,6 +63,27 @@ class WSO2Scraper(BaseScraper):
                             source="WSO2",
                         )
                     )
+                    continue
+
+                if not is_early_career_candidate(raw_title):
+                    continue
+
+                details = ""
+                if full_url != self.URL and detail_fetches < self.max_detail_fetches:
+                    detail_fetches += 1
+                    details = self.fetch_detail_text(full_url, listing_html=listing_html)
+
+                job = self.build_classified_job(
+                    title=title,
+                    company="WSO2",
+                    url=full_url,
+                    source="WSO2",
+                    details=details,
+                    match_title=raw_title,
+                )
+                if job:
+                    seen_urls.add(full_url)
+                    found_jobs.append(job)
 
         except requests.RequestException as e:
             self.logger.error(f"WSO2 static scrape failed: {e}")
