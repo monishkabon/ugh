@@ -19,6 +19,8 @@ from .mitesp import MitespScraper
 from .singer import SingerScraper
 from .cargills import CargillsScraper
 from .octave import OctaveScraper
+from .codimite import CodimiteScraper
+from .dialog import DialogScraper
 
 __all__ = [
     "BaseScraper",
@@ -41,5 +43,7 @@ __all__ = [
     "SingerScraper",
     "CargillsScraper",
     "OctaveScraper",
+    "CodimiteScraper",
+    "DialogScraper",
 ]
 

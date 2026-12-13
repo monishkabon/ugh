@@ -4,9 +4,12 @@ import requests
 
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP
 from scrapers.cargills import CargillsScraper
+from scrapers.codimite import CodimiteScraper
+from scrapers.dialog import DialogScraper
 from scrapers.mitesp import MitespScraper
 from scrapers.octave import OctaveScraper
 from scrapers.singer import SingerScraper
+from scrapers.smartrecruiters import SmartRecruitersScraper
 
 
 class TestMitespScraper(unittest.TestCase):
@@ -362,6 +365,268 @@ class TestOctaveScraper(unittest.TestCase):
         mock_get.side_effect = requests.RequestException("Connection reset")
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
+
+
+class TestCodimiteScraper(unittest.TestCase):
+    """Test suite for CodimiteScraper (BambooHR API and HTML fallback)."""
+
+    def setUp(self):
+        self.scraper = CodimiteScraper()
+
+    @patch("requests.get")
+    def test_scrape_bamboohr_api_and_detail_lookup(self, mock_get):
+        list_resp = MagicMock(status_code=200)
+        list_resp.json.return_value = {
+            "meta": {"totalCount": 4},
+            "result": [
+                {
+                    "id": "26",
+                    "jobOpeningName": "Intern - Business Analyst ",
+                    "departmentLabel": "Product & Delivery",
+                },
+                {
+                    "id": "43",
+                    "jobOpeningName": "Intern/ Trainee SE ",
+                    "departmentLabel": "Engineering",
+                },
+                {
+                    "id": "98",
+                    "jobOpeningName": "Associate Software Engineer",
+                    "departmentLabel": "Engineering",
+                },
+                {
+                    "id": "129",
+                    "jobOpeningName": "Associate Data Analyst (6 Month Contract) ",
+                    "departmentLabel": "Data Science & AI",
+                },
+                {
+                    "id": "120",
+                    "jobOpeningName": "Business Development Executive",
+                    "departmentLabel": "Marketing",
+                },
+            ],
+        }
+        detail_ok = MagicMock(status_code=200)
+        detail_ok.json.return_value = {
+            "result": {
+                "jobOpening": {
+                    "description": "<p>Minimum 2 years of coding experience.</p>"
+                }
+            }
+        }
+        detail_over = MagicMock(status_code=200)
+        detail_over.json.return_value = {
+            "result": {
+                "jobOpening": {
+                    "description": "<p>Requires 3-5 years of analytics experience.</p>"
+                }
+            }
+        }
+        mock_get.side_effect = [list_resp, detail_ok, detail_over]
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0].title, "Intern - Business Analyst")
+        self.assertEqual(jobs[0].company, "Codimite")
+        self.assertEqual(jobs[0].url, "https://codimitepvt.bamboohr.com/careers/26")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
+
+        self.assertEqual(jobs[1].title, "Associate Software Engineer")
+        self.assertEqual(jobs[1].url, "https://codimitepvt.bamboohr.com/careers/98")
+        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_scrape_html_fallback_openings_section(self, mock_get):
+        api_resp = MagicMock(status_code=503)
+        html_resp = MagicMock(
+            status_code=200,
+            text="""
+            <html><body>
+                <section id="openings-section">
+                    <div class="job-cards">
+                        <h3 class="job-title">Intern - Business Analyst</h3>
+                        <a href="https://codimitepvt.bamboohr.com/careers/26">Apply Now</a>
+                    </div>
+                    <div class="job-cards">
+                        <h3 class="job-title">Junior QA Engineer</h3>
+                        <a href="https://codimitepvt.bamboohr.com/careers/150">Apply Now</a>
+                    </div>
+                </section>
+            </body></html>
+            """,
+        )
+        detail_resp = MagicMock(
+            status_code=200,
+            text="<main><p>0-1 years of QA experience required.</p></main>",
+        )
+        mock_get.side_effect = [api_resp, html_resp, detail_resp]
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0].title, "Intern - Business Analyst")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
+        self.assertEqual(jobs[1].title, "Junior QA Engineer")
+        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_scrape_handles_network_error(self, mock_get):
+        mock_get.side_effect = requests.RequestException("Timeout")
+        jobs = self.scraper.scrape()
+        self.assertEqual(jobs, [])
+
+
+class TestDialogScraper(unittest.TestCase):
+    """Test suite for DialogScraper (MiHCM Career Portal)."""
+
+    def setUp(self):
+        self.scraper = DialogScraper()
+
+    @patch("requests.get")
+    def test_scrape_jobs_and_inline_details(self, mock_get):
+        html_resp = MagicMock(
+            status_code=200,
+            text="""
+            <html><body>
+                <div class="hcm-jpp-job" data-rrf-code="5231">
+                    <div class="hcm-jpp-name"><span>Software Engineering Intern</span></div>
+                    <div class="hcm-jpp-company">Dialog Axiata PLC</div>
+                    <input id="hcm-jpp-description" type="hidden" value="&lt;p&gt;Assist engineering team.&lt;/p&gt;" />
+                </div>
+                <div class="hcm-jpp-job" data-rrf-code="5286">
+                    <div class="hcm-jpp-name"><span>Intern - Brand Management</span></div>
+                    <div class="hcm-jpp-company">Interns</div>
+                    <input id="hcm-jpp-description" type="hidden" value="&lt;p&gt;Marketing internship.&lt;/p&gt;" />
+                </div>
+                <div class="hcm-jpp-job" data-rrf-code="6001">
+                    <div class="hcm-jpp-name"><span>Associate Data Analyst</span></div>
+                    <div class="hcm-jpp-company">Dialog Axiata PLC</div>
+                    <input id="hcm-jpp-description" type="hidden" value="&lt;p&gt;0-2 years of experience required.&lt;/p&gt;" />
+                </div>
+                <div class="hcm-jpp-job" data-rrf-code="6002">
+                    <div class="hcm-jpp-name"><span>Junior DevOps Engineer</span></div>
+                    <div class="hcm-jpp-company">Dialog Axiata PLC</div>
+                    <input id="hcm-jpp-description" type="hidden" value="&lt;p&gt;Minimum 4 years experience required.&lt;/p&gt;" />
+                </div>
+                <div class="hcm-jpp-job" data-rrf-code="6003">
+                    <div class="hcm-jpp-name"><span>Senior Lead ML Engineer</span></div>
+                    <div class="hcm-jpp-company">Dialog Axiata PLC</div>
+                    <input id="hcm-jpp-description" type="hidden" value="&lt;p&gt;8 years experience.&lt;/p&gt;" />
+                </div>
+            </body></html>
+            """,
+        )
+        mock_get.return_value = html_resp
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0].title, "Software Engineering Intern")
+        self.assertEqual(jobs[0].company, "Dialog Axiata PLC")
+        self.assertEqual(
+            jobs[0].url,
+            "https://hcmcloud.dialog.lk/CareerPortal/Advert?id=5231&schema=bEopnWmcv9llMiBG3zygOw%3D%3D",
+        )
+        self.assertEqual(jobs[0].source, "Dialog Axiata")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
+
+        self.assertEqual(jobs[1].title, "Associate Data Analyst")
+        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_scrape_normalizes_interns_company_label(self, mock_get):
+        html_resp = MagicMock(
+            status_code=200,
+            text="""
+            <html><body>
+                <div class="hcm-jpp-job" data-rrf-code="5277">
+                    <div class="hcm-jpp-name"><span>Software Engineering Intern</span></div>
+                    <div class="hcm-jpp-company">Interns</div>
+                </div>
+            </body></html>
+            """,
+        )
+        mock_get.return_value = html_resp
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].company, "Dialog Axiata PLC")
+
+    @patch("requests.get")
+    def test_scrape_handles_network_error(self, mock_get):
+        mock_get.side_effect = requests.RequestException("SSL error")
+        jobs = self.scraper.scrape()
+        self.assertEqual(jobs, [])
+
+
+class TestSmartRecruitersLocationFilter(unittest.TestCase):
+    """Test suite verifying IFS SmartRecruiters filters to Sri Lanka or remote."""
+
+    @patch("requests.get")
+    def test_filters_non_lanka_non_remote_and_includes_igt1_and_remote(self, mock_get):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "totalFound": 4,
+            "content": [
+                {
+                    "id": "uk1",
+                    "name": "Software Engineering Intern",
+                    "company": {"name": "IFS"},
+                    "location": {
+                        "city": "Staines-upon-Thames",
+                        "country": "gb",
+                        "remote": False,
+                        "fullLocation": "Staines-upon-Thames, England, United Kingdom",
+                    },
+                },
+                {
+                    "id": "lk1",
+                    "name": "Software Engineering Intern (IGT1)",
+                    "company": {"name": "IFS"},
+                    "location": {
+                        "city": "Port City",
+                        "region": "Western Province",
+                        "country": "lk",
+                        "remote": False,
+                        "fullLocation": "Port City, Western Province, Sri Lanka",
+                    },
+                },
+                {
+                    "id": "rem1",
+                    "name": "Junior Data Analyst",
+                    "company": {"name": "IFS"},
+                    "location": {
+                        "city": "",
+                        "country": "us",
+                        "remote": True,
+                        "fullLocation": "United States",
+                    },
+                    "experienceLevel": {"label": "Entry Level"},
+                },
+                {
+                    "id": "de1",
+                    "name": "Junior Software Engineer",
+                    "company": {"name": "IFS"},
+                    "location": {
+                        "city": "Munich",
+                        "country": "de",
+                        "remote": False,
+                        "fullLocation": "Munich, Germany",
+                    },
+                    "experienceLevel": {"label": "Entry Level"},
+                },
+            ],
+        }
+        detail_rem1 = MagicMock(status_code=200)
+        detail_rem1.json.return_value = {
+            "jobAd": {"sections": {"qualifications": {"text": "<p>0-1 years experience.</p>"}}}
+        }
+        mock_get.side_effect = [resp, detail_rem1]
+
+        jobs = SmartRecruitersScraper().scrape()
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0].title, "Software Engineering Intern (IGT1) (Port City)")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
+        self.assertEqual(jobs[1].title, "Junior Data Analyst (Remote)")
+        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
 
 if __name__ == "__main__":
