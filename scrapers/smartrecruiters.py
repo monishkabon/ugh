@@ -9,12 +9,36 @@ from config.settings import DEFAULT_HEADERS
 
 
 class SmartRecruitersScraper(BaseScraper):
-    """Scrapes IFS careers via the SmartRecruiters public API."""
+    """Scrapes IFS careers (including IGT1) via the SmartRecruiters public API, filtered to Sri Lanka or remote."""
 
     BASE_API_URL = "https://api.smartrecruiters.com/v1/companies/IFS1/postings"
+    SRI_LANKA_CITIES = frozenset({"colombo", "port city", "kandy", "galle"})
 
     def __init__(self):
         super().__init__("IFS (SmartRecruiters)")
+
+    @classmethod
+    def _is_lanka_or_remote(cls, posting: dict) -> bool:
+        location = posting.get("location") or {}
+        if not isinstance(location, dict):
+            return False
+        if location.get("remote") is True:
+            return True
+
+        country = clean_text(str(location.get("country") or "")).lower()
+        region = clean_text(str(location.get("region") or "")).lower()
+        city = clean_text(str(location.get("city") or "")).lower()
+        full_location = clean_text(str(location.get("fullLocation") or "")).lower()
+
+        if country in {"lk", "sri lanka"}:
+            return True
+        if "sri lanka" in region or "sri lanka" in full_location:
+            return True
+        if any(loc_city in city or loc_city in full_location for loc_city in cls.SRI_LANKA_CITIES):
+            return True
+        if "remote" in city or "remote" in full_location:
+            return True
+        return False
 
     @staticmethod
     def _extract_posting_detail(data: Any) -> str:
@@ -50,18 +74,27 @@ class SmartRecruitersScraper(BaseScraper):
                     break
 
                 for posting in postings:
+                    if not self._is_lanka_or_remote(posting):
+                        continue
+
                     raw_title = clean_text(posting.get("name", ""))
                     job_id = posting.get("id", "")
                     company_name = clean_text(
                         posting.get("company", {}).get("name", "IFS")
                     )
-                    city = clean_text(posting.get("location", {}).get("city", ""))
+                    location = posting.get("location", {})
+                    city = clean_text(location.get("city", ""))
 
                     if not raw_title or not job_id:
                         continue
 
                     job_url = f"https://careers.smartrecruiters.com/IFS1/{job_id}"
-                    display_title = f"{raw_title} ({city})" if city else raw_title
+                    if city:
+                        display_title = f"{raw_title} ({city})"
+                    elif location.get("remote") is True:
+                        display_title = f"{raw_title} (Remote)"
+                    else:
+                        display_title = raw_title
 
                     if is_relevant_job(raw_title):
                         found_jobs.append(
