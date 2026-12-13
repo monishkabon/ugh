@@ -15,6 +15,10 @@ from .hayleys import HayleysScraper
 from .keells import KeellsScraper
 from .mas import MasScraper
 from .softsora import SoftSoraScraper
+from .mitesp import MitespScraper
+from .singer import SingerScraper
+from .cargills import CargillsScraper
+from .octave import OctaveScraper
 
 __all__ = [
     "BaseScraper",
@@ -33,5 +37,9 @@ __all__ = [
     "KeellsScraper",
     "MasScraper",
     "SoftSoraScraper",
+    "MitespScraper",
+    "SingerScraper",
+    "CargillsScraper",
+    "OctaveScraper",
 ]
 

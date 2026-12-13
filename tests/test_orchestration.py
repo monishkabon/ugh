@@ -28,6 +28,10 @@ class TestOrchestration(unittest.TestCase):
             scrapers.HayleysScraper,
             scrapers.KeellsScraper,
             scrapers.SoftSoraScraper,
+            scrapers.MitespScraper,
+            scrapers.SingerScraper,
+            scrapers.CargillsScraper,
+            scrapers.OctaveScraper,
         ]
         patches = [patch.object(cls, "scrape", return_value=[]) for cls in scraper_classes]
         patches.append(
