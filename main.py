@@ -33,6 +33,10 @@ from scrapers import (
     KeellsScraper,
     MasScraper,
     SoftSoraScraper,
+    MitespScraper,
+    SingerScraper,
+    CargillsScraper,
+    OctaveScraper,
 )
 
 # Configure logging
@@ -80,6 +84,10 @@ def run_scraper(
         KeellsScraper(),
         MasScraper(),
         SoftSoraScraper(),
+        MitespScraper(),
+        SingerScraper(),
+        CargillsScraper(),
+        OctaveScraper(),
     ]
 
     logger.info(f"⚡ Launching {len(http_scrapers)} HTTP/API scrapers in parallel...")

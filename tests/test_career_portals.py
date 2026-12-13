@@ -1,0 +1,368 @@
+import unittest
+from unittest.mock import MagicMock, patch
+import requests
+
+from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP
+from scrapers.cargills import CargillsScraper
+from scrapers.mitesp import MitespScraper
+from scrapers.octave import OctaveScraper
+from scrapers.singer import SingerScraper
+
+
+class TestMitespScraper(unittest.TestCase):
+    """Test suite for MitespScraper (Manatal REST API and HTML fallback)."""
+
+    def setUp(self):
+        self.scraper = MitespScraper()
+
+    @patch("requests.get")
+    def test_scrape_rest_api_pagination_and_classification(self, mock_get):
+        page1 = MagicMock(status_code=200)
+        page1.json.return_value = {
+            "count": 3,
+            "next": "https://www.careers-page.com/api/v1.0/c/mitesp/jobs/?page=2&page_size=50",
+            "results": [
+                {
+                    "hash": "8XR6W55R",
+                    "position_name": "Intern - Cyber Security",
+                    "description": "<p>Assist security engineers.</p>",
+                },
+                {
+                    "hash": "5W73583R",
+                    "position_name": "Associate Software Engineer",
+                    "description": "<p>Up to 1 year of experience in software development.</p>",
+                },
+            ],
+        }
+        page2 = MagicMock(status_code=200)
+        page2.json.return_value = {
+            "count": 3,
+            "next": None,
+            "results": [
+                {
+                    "hash": "99999999",
+                    "position_name": "Junior Network Engineer",
+                    "description": "<p>Minimum 3 years experience required.</p>",
+                },
+                {
+                    "hash": "88888888",
+                    "position_name": "Head of Supply Chain",
+                    "description": "<p>10 years experience.</p>",
+                },
+            ],
+        }
+        mock_get.side_effect = [page1, page2]
+
+        jobs = self.scraper.scrape()
+
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0].title, "Intern - Cyber Security")
+        self.assertEqual(jobs[0].company, "Millennium IT ESP")
+        self.assertEqual(jobs[0].url, "https://www.careers-page.com/mitesp/job/8XR6W55R")
+        self.assertEqual(jobs[0].source, "Millennium IT ESP")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
+
+        self.assertEqual(jobs[1].title, "Associate Software Engineer")
+        self.assertEqual(jobs[1].url, "https://www.careers-page.com/mitesp/job/5W73583R")
+        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_scrape_rest_api_empty(self, mock_get):
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {"count": 0, "next": None, "results": []}
+        mock_get.return_value = resp
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(jobs, [])
+
+    @patch("requests.get")
+    def test_scrape_html_fallback_with_detail_page(self, mock_get):
+        api_resp = MagicMock(status_code=404)
+        html_resp = MagicMock(
+            status_code=200,
+            text="""
+            <html><body>
+                <ul class="list-unstyled">
+                    <li class="media">
+                        <div class="media-body">
+                            <a href="/mitesp/job/SOC123"><h5>Intern - Cyber Security (SOC)</h5></a>
+                        </div>
+                    </li>
+                    <li class="media">
+                        <div class="media-body">
+                            <a href="/mitesp/job/JQA456"><h5>Junior QA Engineer</h5></a>
+                        </div>
+                    </li>
+                    <li class="media">
+                        <div class="media-body">
+                            <a href="/mitesp/job/DIR789"><h5>Director - Managed Services</h5></a>
+                        </div>
+                    </li>
+                </ul>
+            </body></html>
+            """,
+        )
+        detail_resp = MagicMock(
+            status_code=200,
+            text="<main><p>0-1 years of experience in QA testing.</p></main>",
+        )
+        mock_get.side_effect = [api_resp, html_resp, detail_resp]
+
+        jobs = self.scraper.scrape()
+
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0].title, "Intern - Cyber Security (SOC)")
+        self.assertEqual(jobs[0].url, "https://www.careers-page.com/mitesp/job/SOC123")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
+
+        self.assertEqual(jobs[1].title, "Junior QA Engineer")
+        self.assertEqual(jobs[1].url, "https://www.careers-page.com/mitesp/job/JQA456")
+        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_scrape_handles_network_error(self, mock_get):
+        mock_get.side_effect = requests.RequestException("Connection timed out")
+        jobs = self.scraper.scrape()
+        self.assertEqual(jobs, [])
+
+
+class TestSingerScraper(unittest.TestCase):
+    """Test suite for SingerScraper."""
+
+    def setUp(self):
+        self.scraper = SingerScraper()
+
+    @patch("requests.get")
+    def test_scrape_vacancies_and_classification(self, mock_get):
+        html_resp = MagicMock(
+            status_code=200,
+            text="""
+            <html><body>
+                <section id="vacancies">
+                    <ul class="vacancies__list">
+                        <li class="vacancy" data-department="IT" data-type="Permanent">
+                            <h3 class="vacancy__title">IT Intern</h3>
+                            <a href="https://star.ai.singersl.lk/apply/IT-INTERN-1">Apply</a>
+                        </li>
+                        <li class="vacancy" data-department="Sales" data-type="Internship">
+                            <h3 class="vacancy__title">Retail Quest Internship</h3>
+                            <a href="https://star.ai.singersl.lk/apply/RETAIL-INTERN-2">Apply</a>
+                        </li>
+                        <li class="vacancy" data-department="IT" data-type="Internship">
+                            <h3 class="vacancy__title">Data Analyst</h3>
+                            <a href="https://star.ai.singersl.lk/apply/DATA-ANALYST-3">Apply</a>
+                        </li>
+                        <li class="vacancy" data-department="IT" data-type="Permanent">
+                            <h3 class="vacancy__title">Junior Software Engineer</h3>
+                            <p class="vacancy__summary">Build internal enterprise tools.</p>
+                            <div class="vacancy__detail">0-1 years experience required.</div>
+                            <a href="https://star.ai.singersl.lk/apply/JR-SE-4">Apply</a>
+                        </li>
+                        <li class="vacancy" data-department="IT" data-type="Permanent">
+                            <h3 class="vacancy__title">Associate DevOps Engineer</h3>
+                            <div class="vacancy__detail">Minimum 4 years experience required.</div>
+                            <a href="https://star.ai.singersl.lk/apply/ASSOC-DEVOPS-5">Apply</a>
+                        </li>
+                    </ul>
+                </section>
+            </body></html>
+            """,
+        )
+        mock_get.return_value = html_resp
+
+        jobs = self.scraper.scrape()
+        by_title = {j.title: j for j in jobs}
+
+        self.assertEqual(set(by_title.keys()), {"IT Intern", "Data Analyst", "Junior Software Engineer"})
+        self.assertEqual(by_title["IT Intern"].company, "Singer Sri Lanka")
+        self.assertEqual(by_title["IT Intern"].source, "Singer Sri Lanka")
+        self.assertEqual(by_title["IT Intern"].alert_type, ALERT_TYPE_INTERNSHIP)
+        self.assertEqual(by_title["Data Analyst"].alert_type, ALERT_TYPE_INTERNSHIP)
+        self.assertEqual(by_title["Junior Software Engineer"].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_scrape_detail_fallback_when_inline_missing(self, mock_get):
+        list_resp = MagicMock(
+            status_code=200,
+            text="""
+            <html><body>
+                <li class="vacancy" data-department="IT" data-type="Permanent">
+                    <h3 class="vacancy__title">Associate QA Engineer</h3>
+                    <a href="/apply/ASSOC-QA-1">Apply</a>
+                </li>
+            </body></html>
+            """,
+        )
+        detail_resp = MagicMock(
+            status_code=200,
+            text="<main><p>Fresh graduates with 0-2 years experience welcome.</p></main>",
+        )
+        mock_get.side_effect = [list_resp, detail_resp]
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].title, "Associate QA Engineer")
+        self.assertEqual(jobs[0].url, "https://star.ai.singersl.lk/apply/ASSOC-QA-1")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_scrape_handles_network_error(self, mock_get):
+        mock_get.side_effect = requests.RequestException("DNS error")
+        jobs = self.scraper.scrape()
+        self.assertEqual(jobs, [])
+
+
+class TestCargillsScraper(unittest.TestCase):
+    """Test suite for CargillsScraper (PeoplesHR API)."""
+
+    def setUp(self):
+        self.scraper = CargillsScraper()
+
+    @patch("requests.get")
+    def test_scrape_api_with_vacancies(self, mock_get):
+        api_resp = MagicMock(status_code=200)
+        api_resp.json.return_value = {
+            "Status": {"IsSuccessfull": True, "Message": None},
+            "Vacancys": [
+                {
+                    "AdvId": 101,
+                    "Vacancy": "IT Intern",
+                    "BizUnit": "Cargills (Ceylon) PLC",
+                    "AdvertismentDesc": "Assist the IT support team.",
+                },
+                {
+                    "AdvId": 102,
+                    "Vacancy": "Junior Software Engineer",
+                    "BizUnit": "",
+                    "AdvertismentDesc": "<p>0-1 years experience in Python.</p>",
+                },
+                {
+                    "AdvId": 103,
+                    "Vacancy": "Associate Data Analyst",
+                    "BizUnit": "Cargills Retail",
+                    "AdvertismentDesc": "<p>Minimum 3 years experience required.</p>",
+                },
+                {
+                    "AdvId": 104,
+                    "Vacancy": "Store Manager",
+                    "BizUnit": "Cargills Food City",
+                    "AdvertismentDesc": "5 years retail management.",
+                },
+            ],
+        }
+        mock_get.return_value = api_resp
+
+        jobs = self.scraper.scrape()
+
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0].title, "IT Intern")
+        self.assertEqual(jobs[0].company, "Cargills (Ceylon) PLC")
+        self.assertEqual(
+            jobs[0].url,
+            "https://careerscargills.peopleshr.com/Advertisements/ViewAdvertisementDetails/101",
+        )
+        self.assertEqual(jobs[0].source, "Cargills")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
+
+        self.assertEqual(jobs[1].title, "Junior Software Engineer")
+        self.assertEqual(jobs[1].company, "Cargills Ceylon")
+        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_scrape_api_empty_vacancies(self, mock_get):
+        api_resp = MagicMock(status_code=200)
+        api_resp.json.return_value = {
+            "Status": {"IsSuccessfull": False, "Message": None},
+            "Vacancys": [],
+        }
+        mock_get.return_value = api_resp
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(jobs, [])
+
+    @patch("requests.get")
+    def test_scrape_handles_network_error(self, mock_get):
+        mock_get.side_effect = requests.RequestException("Timeout")
+        jobs = self.scraper.scrape()
+        self.assertEqual(jobs, [])
+
+
+class TestOctaveScraper(unittest.TestCase):
+    """Test suite for OctaveScraper."""
+
+    def setUp(self):
+        self.scraper = OctaveScraper()
+
+    @patch("requests.get")
+    def test_scrape_career_cards_and_detail_lookup(self, mock_get):
+        list_resp = MagicMock(
+            status_code=200,
+            text="""
+            <html><body>
+                <div class="career">
+                    <div class="top">
+                        <div class="desig">Data Scientist Intern</div>
+                    </div>
+                    <div class="btn-wrap">
+                        <a class="site-btn" href="https://careers.keells.com/job-invite/13301/">Explore More</a>
+                    </div>
+                </div>
+                <div class="career">
+                    <div class="top">
+                        <div class="desig">Junior Data Engineer</div>
+                    </div>
+                    <div class="btn-wrap">
+                        <a class="site-btn" href="https://careers.keells.com/job-invite/13302/">Explore More</a>
+                    </div>
+                </div>
+                <div class="career">
+                    <div class="top">
+                        <div class="desig">Associate AI Engineer</div>
+                    </div>
+                    <div class="btn-wrap">
+                        <a class="site-btn" href="https://careers.keells.com/job-invite/13303/">Explore More</a>
+                    </div>
+                </div>
+                <div class="career">
+                    <div class="top">
+                        <div class="desig">Data Scientist</div>
+                    </div>
+                    <div class="btn-wrap">
+                        <a class="site-btn" href="https://careers.keells.com/job-invite/13308/">Explore More</a>
+                    </div>
+                </div>
+            </body></html>
+            """,
+        )
+        detail_ok = MagicMock(
+            status_code=200,
+            text="<main><p>Suitable for recent graduates with 0-2 years of experience.</p></main>",
+        )
+        detail_over = MagicMock(
+            status_code=200,
+            text="<main><p>Requires at least 3 years of experience.</p></main>",
+        )
+        mock_get.side_effect = [list_resp, detail_ok, detail_over]
+
+        jobs = self.scraper.scrape()
+
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0].title, "Data Scientist Intern")
+        self.assertEqual(jobs[0].company, "OCTAVE")
+        self.assertEqual(jobs[0].source, "OCTAVE")
+        self.assertEqual(jobs[0].url, "https://careers.keells.com/job-invite/13301/")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
+
+        self.assertEqual(jobs[1].title, "Junior Data Engineer")
+        self.assertEqual(jobs[1].url, "https://careers.keells.com/job-invite/13302/")
+        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_scrape_handles_network_error(self, mock_get):
+        mock_get.side_effect = requests.RequestException("Connection reset")
+        jobs = self.scraper.scrape()
+        self.assertEqual(jobs, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
