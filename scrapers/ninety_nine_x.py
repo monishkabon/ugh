@@ -1,7 +1,7 @@
 import json
 import requests
 from bs4 import BeautifulSoup
-from typing import List
+from typing import Any, List
 
 from scrapers.base import BaseScraper, extract_dict_details
 from models.job import Job
@@ -19,6 +19,26 @@ class NinetyNineXScraper(BaseScraper):
     def __init__(self):
         super().__init__("99x")
 
+    @classmethod
+    def _extract_job_items(cls, node: Any) -> List[dict]:
+        """Collect job-item dicts from both flat props.items and nested React4XP regions."""
+        collected: List[dict] = []
+        if isinstance(node, dict):
+            raw_items = node.get("items")
+            if isinstance(raw_items, list):
+                for entry in raw_items:
+                    if isinstance(entry, dict) and (
+                        "title" in entry or "name" in entry
+                    ) and ("href" in entry or "intro" in entry):
+                        collected.append(entry)
+            for key, value in node.items():
+                if key != "items":
+                    collected.extend(cls._extract_job_items(value))
+        elif isinstance(node, list):
+            for entry in node:
+                collected.extend(cls._extract_job_items(entry))
+        return collected
+
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_urls = set()
@@ -33,13 +53,16 @@ class NinetyNineXScraper(BaseScraper):
             # Find the React4XP script tags containing job data
             script_tags = soup.find_all("script", {"type": "application/json"})
             for script_tag in script_tags:
+                if not script_tag.string:
+                    continue
                 try:
                     json_data = json.loads(script_tag.string)
-                    props = json_data.get("props", {})
-                    items = props.get("items", [])
+                    items = self._extract_job_items(json_data)
 
                     for item in items:
-                        job_name = clean_text(item.get("name", ""))
+                        job_name = clean_text(
+                            item.get("title") or item.get("name") or ""
+                        )
                         job_href = item.get("href", "") or self.URL
                         job_intro = clean_text(item.get("intro", ""))
 
