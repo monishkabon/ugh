@@ -39,6 +39,8 @@ from scrapers import (
     OctaveScraper,
     CodimiteScraper,
     DialogScraper,
+    AscenticScraper,
+    HnbScraper,
 )
 
 # Configure logging
@@ -92,6 +94,8 @@ def run_scraper(
         OctaveScraper(),
         CodimiteScraper(),
         DialogScraper(),
+        AscenticScraper(),
+        HnbScraper(),
     ]
 
     logger.info(f"⚡ Launching {len(http_scrapers)} HTTP/API scrapers in parallel...")

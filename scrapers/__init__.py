@@ -21,6 +21,8 @@ from .cargills import CargillsScraper
 from .octave import OctaveScraper
 from .codimite import CodimiteScraper
 from .dialog import DialogScraper
+from .ascentic import AscenticScraper
+from .hnb import HnbScraper
 
 __all__ = [
     "BaseScraper",
@@ -45,5 +47,7 @@ __all__ = [
     "OctaveScraper",
     "CodimiteScraper",
     "DialogScraper",
+    "AscenticScraper",
+    "HnbScraper",
 ]
 

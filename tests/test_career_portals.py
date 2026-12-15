@@ -1,12 +1,16 @@
+import json
 import unittest
 from unittest.mock import MagicMock, patch
 import requests
 
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP
+from scrapers.ascentic import AscenticScraper
 from scrapers.cargills import CargillsScraper
 from scrapers.codimite import CodimiteScraper
 from scrapers.dialog import DialogScraper
+from scrapers.hnb import HnbScraper
 from scrapers.mitesp import MitespScraper
+from scrapers.ninety_nine_x import NinetyNineXScraper
 from scrapers.octave import OctaveScraper
 from scrapers.singer import SingerScraper
 from scrapers.smartrecruiters import SmartRecruitersScraper
@@ -626,6 +630,204 @@ class TestSmartRecruitersLocationFilter(unittest.TestCase):
         self.assertEqual(jobs[0].title, "Software Engineering Intern (IGT1) (Port City)")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
         self.assertEqual(jobs[1].title, "Junior Data Analyst (Remote)")
+        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+
+class TestAscenticScraper(unittest.TestCase):
+    """Test suite for AscenticScraper (Teamtailor JSON feed and HTML fallback)."""
+
+    def setUp(self):
+        self.scraper = AscenticScraper()
+
+    @patch("requests.get")
+    def test_scrape_json_feed_and_classification(self, mock_get):
+        feed_resp = MagicMock(status_code=200)
+        feed_resp.json.return_value = {
+            "version": "https://jsonfeed.org/version/1.1",
+            "items": [
+                {
+                    "title": "Software Engineering Intern",
+                    "url": "https://career.ascentic.se/jobs/101-sw-intern",
+                    "content_html": "<p>Join our Colombo engineering team.</p>",
+                },
+                {
+                    "title": "Junior QA Engineer",
+                    "url": "https://career.ascentic.se/jobs/102-jr-qa",
+                    "content_html": "<p>0-1 years of experience in testing.</p>",
+                },
+                {
+                    "title": "Associate Software Engineer",
+                    "url": "https://career.ascentic.se/jobs/103-assoc-se",
+                    "content_html": "<p>Requires 4+ years experience.</p>",
+                },
+                {
+                    "title": "Talent Pool - Data Science (AI/ML)",
+                    "url": "https://career.ascentic.se/jobs/104-talent-pool",
+                    "content_html": "<p>Share your CV to join our talent pool.</p>",
+                },
+            ],
+        }
+        mock_get.return_value = feed_resp
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0].title, "Software Engineering Intern")
+        self.assertEqual(jobs[0].company, "Ascentic")
+        self.assertEqual(jobs[0].source, "Ascentic")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
+        self.assertEqual(jobs[1].title, "Junior QA Engineer")
+        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_scrape_html_fallback(self, mock_get):
+        feed_resp = MagicMock(status_code=503)
+        html_resp = MagicMock(
+            status_code=200,
+            text="""
+            <html><body>
+                <ul>
+                    <li>
+                        <a href="https://career.ascentic.se/jobs/201-data-intern">
+                            <span class="absolute inset-0"></span>
+                            Data Analyst Intern
+                        </a>
+                    </li>
+                    <li>
+                        <a href="https://career.ascentic.se/jobs/202-jr-dev">
+                            Junior Software Engineer
+                        </a>
+                    </li>
+                </ul>
+            </body></html>
+            """,
+        )
+        detail_resp = MagicMock(
+            status_code=200,
+            text="<main><p>Fresh graduates welcome, up to 1 year experience.</p></main>",
+        )
+        mock_get.side_effect = [feed_resp, html_resp, detail_resp]
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0].title, "Data Analyst Intern")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
+        self.assertEqual(jobs[1].title, "Junior Software Engineer")
+        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_scrape_handles_network_error(self, mock_get):
+        mock_get.side_effect = requests.RequestException("Timeout")
+        self.assertEqual(self.scraper.scrape(), [])
+
+
+class TestHnbScraper(unittest.TestCase):
+    """Test suite for HnbScraper (XpressJobs organization API)."""
+
+    def setUp(self):
+        self.scraper = HnbScraper(max_pages=2, page_size=50)
+
+    @patch("requests.get")
+    def test_scrape_hnb_organization_jobs(self, mock_get):
+        api_resp = MagicMock(status_code=200)
+        api_resp.json.return_value = {
+            "jobs": [
+                {
+                    "jobId": 363238,
+                    "jobTitle": "Graduate / Undergraduate Trainee - Data Privacy (Outsourced)",
+                    "organizationName": "Hatton National Bank PLC",
+                    "overview": "Degree in Data Privacy, IT, or Cyber Security.",
+                },
+                {
+                    "jobId": 363239,
+                    "jobTitle": "Junior Software Engineer",
+                    "organizationName": "Hatton National Bank PLC",
+                    "overview": "Please refer to the job advert for further information.",
+                },
+                {
+                    "jobId": 363234,
+                    "jobTitle": "Walk-In Interview | Call Centre Agent (Fixed Term Contract)",
+                    "organizationName": "Hatton National Bank PLC",
+                    "overview": "Freshers are welcome.",
+                },
+            ]
+        }
+        detail_resp = MagicMock(
+            status_code=200,
+            text="<main><p>0-2 years of software development experience.</p></main>",
+        )
+        mock_get.side_effect = [api_resp, detail_resp]
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(
+            jobs[0].title,
+            "Graduate / Undergraduate Trainee - Data Privacy (Outsourced)",
+        )
+        self.assertEqual(jobs[0].company, "Hatton National Bank PLC")
+        self.assertEqual(jobs[0].url, "https://xpress.jobs/jobs/view/363238")
+        self.assertEqual(jobs[0].source, "HNB")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
+
+        self.assertEqual(jobs[1].title, "Junior Software Engineer")
+        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_scrape_handles_network_error(self, mock_get):
+        mock_get.side_effect = requests.RequestException("Network down")
+        self.assertEqual(self.scraper.scrape(), [])
+
+
+class TestNinetyNineXNestedHydration(unittest.TestCase):
+    """Test suite verifying 99x nested React4XP hydration JSON parsing."""
+
+    @patch("requests.get")
+    def test_scrape_nested_react4xp_components_with_title_field(self, mock_get):
+        payload = {
+            "command": "hydrate",
+            "props": {
+                "component": {
+                    "descriptor": "no.seeds.99x:default",
+                    "regions": {
+                        "main": {
+                            "components": [
+                                {
+                                    "component": {"descriptor": "no.seeds.99x:job-offerings"},
+                                    "data": {
+                                        "items": [
+                                            {
+                                                "title": "Software Engineering Intern",
+                                                "href": "https://99x.io/careers/open-positions/se-intern",
+                                                "intro": "Internship for undergrads.",
+                                            },
+                                            {
+                                                "title": "Associate QA Engineer",
+                                                "href": "https://99x.io/careers/open-positions/assoc-qa",
+                                                "intro": "0-2 years experience required.",
+                                            },
+                                            {
+                                                "title": "Technical Lead - Ruby on Rails",
+                                                "href": "https://99x.io/careers/open-positions/tl-ror",
+                                                "intro": "7+ years experience.",
+                                            },
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    },
+                }
+            },
+        }
+        html_doc = (
+            f'<html><body><script type="application/json">{json.dumps(payload)}</script></body></html>'
+        )
+        mock_get.return_value = MagicMock(status_code=200, text=html_doc)
+
+        jobs = NinetyNineXScraper().scrape()
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0].title, "Software Engineering Intern")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
+        self.assertEqual(jobs[1].title, "Associate QA Engineer")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
 
