@@ -1,10 +1,15 @@
 import urllib.parse
 from typing import List
 
-from scrapers.base import BaseScraper
+from scrapers.base import (
+    STATUS_BLOCKED,
+    STATUS_LAYOUT_MISMATCH,
+    STATUS_NETWORK_ERROR,
+    BaseScraper,
+)
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_early_career_candidate, is_relevant_job
+from utils.matcher import is_relevant_job
 
 
 class PlaywrightScraper(BaseScraper):
@@ -25,11 +30,13 @@ class PlaywrightScraper(BaseScraper):
 
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
+        diag = self.reset_diagnostic()
 
         try:
             from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
         except ImportError:
             self.logger.warning("Playwright is not installed. Skipping browser-based scrapers.")
+            self.set_diagnostic_status(STATUS_NETWORK_ERROR, "Playwright is not installed.")
             return found_jobs
 
         try:
@@ -51,7 +58,6 @@ class PlaywrightScraper(BaseScraper):
                     viewport={"width": 1280, "height": 720},
                 )
 
-                # Block heavy assets & tracking domains to speed up execution
                 def block_unnecessary_resources(route):
                     url = route.request.url.lower()
                     blocked_extensions = [
@@ -78,8 +84,31 @@ class PlaywrightScraper(BaseScraper):
                     self.logger.info(f"Visiting {site_name} ({site_url})...")
 
                     try:
-                        # Use domcontentloaded instead of networkidle for much faster response
-                        page.goto(site_url, wait_until="domcontentloaded", timeout=20000)
+                        nav_response = page.goto(site_url, wait_until="domcontentloaded", timeout=20000)
+                        nav_status = getattr(nav_response, "status", None)
+                        if isinstance(nav_status, int):
+                            diag.http_status = nav_status
+                            if nav_status in (401, 403):
+                                self.logger.warning(
+                                    f"{site_name} blocked automated access (HTTP {nav_status}) at {site_url}."
+                                )
+                                self.set_diagnostic_status(
+                                    STATUS_BLOCKED,
+                                    f"{site_name} returned HTTP {nav_status} (access blocked).",
+                                    http_status=nav_status,
+                                )
+                                continue
+                            if nav_status >= 400:
+                                self.logger.error(
+                                    f"{site_name} returned HTTP {nav_status} at {site_url}."
+                                )
+                                self.set_diagnostic_status(
+                                    STATUS_NETWORK_ERROR,
+                                    f"{site_name} returned HTTP {nav_status}.",
+                                    http_status=nav_status,
+                                )
+                                continue
+
                         page.wait_for_timeout(2000)
 
                         try:
@@ -87,7 +116,6 @@ class PlaywrightScraper(BaseScraper):
                         except Exception:
                             main_page_text = ""
 
-                        # Snapshot link candidates before any detail navigation invalidates handles
                         raw_links = []
                         for link in page.query_selector_all("a"):
                             try:
@@ -97,11 +125,24 @@ class PlaywrightScraper(BaseScraper):
                             except Exception:
                                 continue
 
-                        seen_titles = set()
-                        detail_fetches = 0
+                        diag.raw_count += len(raw_links)
+                        if not raw_links:
+                            self.logger.warning(
+                                f"{site_name} rendered 0 links at {site_url}."
+                            )
+                            self.set_diagnostic_status(
+                                STATUS_LAYOUT_MISMATCH,
+                                f"{site_name} rendered 0 links.",
+                                http_status=diag.http_status,
+                            )
+                            continue
 
+                        seen_titles = set()
                         for link_text, href in raw_links:
-                            if not link_text or link_text.lower() in seen_titles:
+                            if not link_text:
+                                continue
+                            if link_text.lower() in seen_titles:
+                                diag.record_skip("duplicate")
                                 continue
 
                             job_url = href
@@ -113,34 +154,35 @@ class PlaywrightScraper(BaseScraper):
 
                             if is_relevant_job(link_text):
                                 seen_titles.add(link_text.lower())
-                                found_jobs.append(
-                                    Job(
-                                        title=link_text,
-                                        company=site_name,
-                                        url=resolved_url,
-                                        source=site_name,
-                                    )
+                                job = Job(
+                                    title=link_text,
+                                    company=site_name,
+                                    url=resolved_url,
+                                    source=site_name,
                                 )
+                                found_jobs.append(job)
+                                diag.record_match(job.alert_type)
                                 continue
 
-                            if not is_early_career_candidate(link_text):
+                            if not self.needs_detail_evaluation(link_text):
+                                diag.record_skip(self.classify_skip_reason(link_text))
                                 continue
 
                             details = ""
-                            if (
-                                resolved_url != site_url
-                                and detail_fetches < self.max_detail_fetches
-                            ):
-                                detail_fetches += 1
-                                try:
-                                    page.goto(resolved_url, wait_until="domcontentloaded", timeout=15000)
-                                    detail_body = clean_text(page.inner_text("body") or "")
-                                    if detail_body and detail_body != main_page_text:
-                                        details = detail_body
-                                except Exception as detail_err:
-                                    self.logger.warning(
-                                        f"Playwright detail fetch failed for {resolved_url}: {detail_err}"
-                                    )
+                            if resolved_url != site_url:
+                                if diag.detail_fetches_used < self.max_detail_fetches:
+                                    diag.detail_fetches_used += 1
+                                    try:
+                                        page.goto(resolved_url, wait_until="domcontentloaded", timeout=15000)
+                                        detail_body = clean_text(page.inner_text("body") or "")
+                                        if detail_body and detail_body != main_page_text:
+                                            details = detail_body
+                                    except Exception as detail_err:
+                                        self.logger.warning(
+                                            f"Playwright detail fetch failed for {resolved_url}: {detail_err}"
+                                        )
+                                else:
+                                    diag.detail_fetches_skipped_cap += 1
 
                             job = self.build_classified_job(
                                 title=link_text,
@@ -152,15 +194,22 @@ class PlaywrightScraper(BaseScraper):
                             if job:
                                 seen_titles.add(link_text.lower())
                                 found_jobs.append(job)
+                                diag.record_match(job.alert_type)
+                            else:
+                                diag.record_skip(self.classify_skip_reason(link_text, details=details))
 
                     except PlaywrightTimeout:
                         self.logger.warning(f"Timeout loading {site_name} at {site_url}")
+                        self.set_diagnostic_status(STATUS_NETWORK_ERROR, f"Timeout loading {site_name}.")
                     except Exception as e:
                         self.logger.error(f"Error scraping {site_name}: {e}")
+                        self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
 
                 browser.close()
 
         except Exception as e:
             self.logger.error(f"Playwright execution failed: {e}")
+            self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
 
+        self.finalize_diagnostic()
         return found_jobs

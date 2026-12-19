@@ -4,10 +4,10 @@ from typing import List, Set
 import requests
 from bs4 import BeautifulSoup
 
-from scrapers.base import BaseScraper, extract_html_detail_text
+from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper, extract_html_detail_text
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_early_career_candidate, is_relevant_job
+from utils.matcher import is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 
@@ -45,10 +45,11 @@ class DialogScraper(BaseScraper):
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_urls: Set[str] = set()
-        detail_fetches = 0
+        diag = self.reset_diagnostic()
 
         try:
             response = requests.get(self.URL, headers=DEFAULT_HEADERS, timeout=25)
+            diag.http_status = response.status_code
             response.raise_for_status()
             listing_html = response.text if isinstance(response.text, str) else ""
             soup = BeautifulSoup(listing_html, "html.parser")
@@ -56,11 +57,14 @@ class DialogScraper(BaseScraper):
             for card in soup.select("div.hcm-jpp-job"):
                 name_el = card.select_one(".hcm-jpp-name")
                 if not name_el:
+                    diag.record_skip("incomplete")
                     continue
                 title = clean_text(html.unescape(name_el.get_text(" ", strip=True)))
                 if not title:
+                    diag.record_skip("incomplete")
                     continue
 
+                diag.raw_count += 1
                 rrf_code = clean_text(str(card.get("data-rrf-code") or ""))
                 job_url = (
                     f"{self.ADVERT_BASE_URL}?id={urllib.parse.quote(rrf_code)}&schema={self.SCHEMA_PARAM}"
@@ -68,6 +72,7 @@ class DialogScraper(BaseScraper):
                     else self.URL
                 )
                 if job_url in seen_urls:
+                    diag.record_skip("duplicate")
                     continue
 
                 company_el = card.select_one(".hcm-jpp-company")
@@ -84,27 +89,26 @@ class DialogScraper(BaseScraper):
 
                 if is_relevant_job(title):
                     seen_urls.add(job_url)
-                    found_jobs.append(
-                        Job(
-                            title=title,
-                            company=company,
-                            url=job_url,
-                            source=self.name,
-                        )
+                    job = Job(
+                        title=title,
+                        company=company,
+                        url=job_url,
+                        source=self.name,
                     )
+                    found_jobs.append(job)
+                    diag.record_match(job.alert_type)
                     continue
 
-                if not is_early_career_candidate(title):
+                if not self.needs_detail_evaluation(title):
+                    diag.record_skip(self.classify_skip_reason(title))
                     continue
 
                 details = self._extract_inline_details(card)
-                if (
-                    not details
-                    and job_url != self.URL
-                    and detail_fetches < self.max_detail_fetches
-                ):
-                    detail_fetches += 1
-                    details = self.fetch_detail_text(job_url, listing_html=listing_html)
+                if not details and job_url != self.URL:
+                    if diag.detail_fetches_used < self.max_detail_fetches:
+                        details = self.fetch_detail_text(job_url, listing_html=listing_html)
+                    else:
+                        diag.detail_fetches_skipped_cap += 1
 
                 job = self.build_classified_job(
                     title=title,
@@ -116,10 +120,16 @@ class DialogScraper(BaseScraper):
                 if job:
                     seen_urls.add(job_url)
                     found_jobs.append(job)
+                    diag.record_match(job.alert_type)
+                else:
+                    diag.record_skip(self.classify_skip_reason(title, details=details))
 
         except requests.RequestException as e:
             self.logger.error(f"Dialog scrape failed: {e}")
+            self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
         except Exception as e:
             self.logger.error(f"Dialog parsing error: {e}")
+            self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
 
+        self.finalize_diagnostic()
         return found_jobs

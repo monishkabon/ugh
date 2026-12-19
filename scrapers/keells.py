@@ -1,12 +1,12 @@
 import urllib.parse
 import requests
 from bs4 import BeautifulSoup
-from typing import List, Set
+from typing import List, Set, Tuple
 
-from scrapers.base import BaseScraper
+from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_early_career_candidate, is_relevant_job
+from utils.matcher import is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 
@@ -26,7 +26,9 @@ class KeellsScraper(BaseScraper):
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_urls: Set[str] = set()
-        detail_fetches = 0
+        pending_candidates: List[Tuple[int, str, str, str, str]] = []
+        diag = self.reset_diagnostic()
+        any_success = False
 
         offset = 0
         page_count = 0
@@ -39,7 +41,9 @@ class KeellsScraper(BaseScraper):
                     url = f"{self.ALL_JOBS_URL}/{offset}/?q=&sortColumn=referencedate&sortDirection=desc"
 
                 response = requests.get(url, headers=DEFAULT_HEADERS, timeout=25)
+                diag.http_status = response.status_code
                 response.raise_for_status()
+                any_success = True
                 listing_html = response.text if isinstance(response.text, str) else ""
 
                 soup = BeautifulSoup(response.text, "html.parser")
@@ -47,7 +51,6 @@ class KeellsScraper(BaseScraper):
                 if not table:
                     break
 
-                # The first 2 rows are table headers; job rows follow
                 rows = table.find_all("tr")
                 job_rows = [r for r in rows if r.find("td")]
                 if not job_rows:
@@ -56,17 +59,22 @@ class KeellsScraper(BaseScraper):
                 for row in job_rows:
                     link = row.find("a", href=True)
                     if not link:
+                        diag.record_skip("incomplete")
                         continue
 
                     raw_title = link.get_text(strip=True)
                     title = clean_text(raw_title)
                     if not title:
+                        diag.record_skip("incomplete")
                         continue
 
+                    diag.raw_count += 1
                     href = link["href"].strip()
                     job_url = urllib.parse.urljoin(self.BASE_URL, href)
                     if job_url in seen_urls:
+                        diag.record_skip("duplicate")
                         continue
+                    seen_urls.add(job_url)
 
                     tds = row.find_all("td")
                     department = (
@@ -76,44 +84,58 @@ class KeellsScraper(BaseScraper):
                     )
 
                     if is_relevant_job(title):
-                        seen_urls.add(job_url)
-                        found_jobs.append(
-                            Job(
-                                title=title,
-                                company=department,
-                                url=job_url,
-                                source=self.name,
-                            )
+                        job = Job(
+                            title=title,
+                            company=department,
+                            url=job_url,
+                            source=self.name,
                         )
-                        continue
-
-                    if not is_early_career_candidate(title):
-                        continue
-
-                    details = ""
-                    if detail_fetches < self.max_detail_fetches:
-                        detail_fetches += 1
-                        details = self.fetch_detail_text(job_url, listing_html=listing_html)
-
-                    job = self.build_classified_job(
-                        title=title,
-                        company=department,
-                        url=job_url,
-                        source=self.name,
-                        details=details,
-                    )
-                    if job:
-                        seen_urls.add(job_url)
                         found_jobs.append(job)
+                        diag.record_match(job.alert_type)
+                        continue
+
+                    if not self.needs_detail_evaluation(title):
+                        diag.record_skip(self.classify_skip_reason(title))
+                        continue
+
+                    pending_candidates.append(
+                        (self.candidate_priority(title), title, department, job_url, listing_html)
+                    )
 
                 offset += 10
                 page_count += 1
 
             except requests.RequestException as e:
                 self.logger.error(f"Keells scrape request failed (offset {offset}): {e}")
+                if not any_success:
+                    self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
                 break
             except Exception as e:
                 self.logger.error(f"Keells parsing error (offset {offset}): {e}")
+                if not any_success:
+                    self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
                 break
 
+        pending_candidates.sort(key=lambda item: item[0])
+        for _, title, department, job_url, listing_html in pending_candidates:
+            details = ""
+            if diag.detail_fetches_used < self.max_detail_fetches:
+                details = self.fetch_detail_text(job_url, listing_html=listing_html)
+            else:
+                diag.detail_fetches_skipped_cap += 1
+
+            job = self.build_classified_job(
+                title=title,
+                company=department,
+                url=job_url,
+                source=self.name,
+                details=details,
+            )
+            if job:
+                found_jobs.append(job)
+                diag.record_match(job.alert_type)
+            else:
+                diag.record_skip(self.classify_skip_reason(title, details=details))
+
+        self.finalize_diagnostic(empty_confirmed=any_success and diag.raw_count == 0)
         return found_jobs
