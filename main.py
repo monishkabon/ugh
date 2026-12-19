@@ -7,8 +7,9 @@ import sys
 import time
 from typing import List, Optional
 
-from config.settings import JOB_HISTORY_FILE
+from config.settings import JOB_HISTORY_FILE, SCRAPER_LOG_FILE
 from models.job import ALERT_TYPE_ENTRY_LEVEL, Job
+from scrapers.base import PortalDiagnostic
 from services.job_history import JobHistoryError, load_job_history, record_job_observations
 from services.notifier import (
     format_job_message,
@@ -17,6 +18,7 @@ from services.notifier import (
 )
 from services.storage import load_seen_jobs, save_seen_jobs
 from services.trend_report import TrendReportError, build_trend_report
+from utils.logging_config import format_portal_diagnostics, setup_logging
 from scrapers import (
     TopJobsScraper,
     RoosterScraper,
@@ -43,12 +45,7 @@ from scrapers import (
     HnbScraper,
 )
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
+# Logger configured in run_scraper() via utils.logging_config.setup_logging
 logger = logging.getLogger(__name__)
 
 
@@ -62,15 +59,19 @@ def run_scraper(
     send_trend_report: Optional[bool] = None,
     history_file: Optional[str] = None,
     observed_at: Optional[datetime] = None,
+    log_file: Optional[str] = None,
 ) -> bool:
     """Main entry point — orchestrates concurrent scrapers, deduplicates, records history, and notifies."""
+    active_log_file = setup_logging(log_file=log_file or SCRAPER_LOG_FILE)
     start_time = time.time()
     logger.info("=" * 60)
     logger.info("🚀 Starting Internship Job Scraper (Modular & Concurrent)")
+    logger.info(f"📝 Diagnostic log file: {active_log_file}")
     logger.info("=" * 60)
 
     seen_jobs = load_seen_jobs()
     all_found_jobs: List[Job] = []
+    portal_diagnostics = []
 
     # 1. Concurrent HTTP & API scrapers
     http_scrapers = [
@@ -107,6 +108,9 @@ def run_scraper(
             scraper = future_to_scraper[future]
             try:
                 results = future.result()
+                diag = getattr(scraper, "last_diagnostic", None)
+                if isinstance(diag, PortalDiagnostic):
+                    portal_diagnostics.append(diag)
                 logger.info(f"  ✓ {scraper.name}: Found {len(results)} matching job(s)")
                 all_found_jobs.extend(results)
             except Exception as e:
@@ -120,11 +124,22 @@ def run_scraper(
     browser_start = time.time()
     try:
         browser_results = playwright_scraper.scrape()
+        browser_diag = getattr(playwright_scraper, "last_diagnostic", None)
+        if isinstance(browser_diag, PortalDiagnostic):
+            portal_diagnostics.append(browser_diag)
         logger.info(f"  ✓ Browser scraper: Found {len(browser_results)} matching job(s)")
         all_found_jobs.extend(browser_results)
     except Exception as e:
         logger.error(f"  ✗ Browser scraper failed: {e}")
     logger.info(f"🌐 Browser scraping completed in {time.time() - browser_start:.2f}s")
+
+    if portal_diagnostics:
+        logger.info("\n📋 Per-portal diagnostic summary:")
+        for line in format_portal_diagnostics(sorted(portal_diagnostics, key=lambda d: d.portal_name.lower())):
+            if line.startswith("DEGRADED PORTALS"):
+                logger.warning(f"   {line}")
+            else:
+                logger.info(f"   {line}")
 
     # 3. Deduplicate and detect new jobs (process internships first so internship classification wins)
     logger.info("\n🔍 Processing and deduplicating results...")

@@ -17,6 +17,11 @@ TREND_REPORT_EMAIL = os.getenv("TREND_REPORT_EMAIL", "")
 # Matching strictness
 STRICT_ROLE_MATCH = os.getenv("STRICT_ROLE_MATCH", "true").lower() == "true"
 
+# Logging and detail-fetch limits
+SCRAPER_LOG_FILE = os.getenv("SCRAPER_LOG_FILE", os.path.join(BASE_DIR, "logs", "scraper.log"))
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+DEFAULT_MAX_DETAIL_FETCHES = int(os.getenv("MAX_DETAIL_FETCHES", "40"))
+
 # Standard HTTP headers for scraping
 DEFAULT_HEADERS = {
     "User-Agent": (
