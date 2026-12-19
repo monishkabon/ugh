@@ -257,9 +257,10 @@ class TestCargillsScraper(unittest.TestCase):
                 },
             ],
         }
-        mock_get.return_value = api_resp
-
-        jobs = self.scraper.scrape()
+        mock_session = MagicMock()
+        mock_session.get.side_effect = [MagicMock(status_code=200), api_resp]
+        with patch("requests.Session", return_value=mock_session):
+            jobs = self.scraper.scrape()
 
         self.assertEqual(len(jobs), 2)
         self.assertEqual(jobs[0].title, "IT Intern")
@@ -275,21 +276,26 @@ class TestCargillsScraper(unittest.TestCase):
         self.assertEqual(jobs[1].company, "Cargills Ceylon")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
-    def test_scrape_api_empty_vacancies(self, mock_get):
+    @patch("requests.Session")
+    def test_scrape_api_empty_vacancies(self, mock_session_cls):
         api_resp = MagicMock(status_code=200)
         api_resp.json.return_value = {
             "Status": {"IsSuccessfull": False, "Message": None},
             "Vacancys": [],
+            "JobTypes": [{"JobTypeName": "PERMANENT"}],
         }
-        mock_get.return_value = api_resp
+        mock_session = MagicMock()
+        mock_session.get.side_effect = [MagicMock(status_code=200), api_resp]
+        mock_session_cls.return_value = mock_session
 
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
-    @patch("requests.get")
-    def test_scrape_handles_network_error(self, mock_get):
-        mock_get.side_effect = requests.RequestException("Timeout")
+    @patch("requests.Session")
+    def test_scrape_handles_network_error(self, mock_session_cls):
+        mock_session = MagicMock()
+        mock_session.get.side_effect = requests.RequestException("Timeout")
+        mock_session_cls.return_value = mock_session
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
@@ -410,6 +416,14 @@ class TestCodimiteScraper(unittest.TestCase):
                 },
             ],
         }
+        detail_se = MagicMock(status_code=200)
+        detail_se.json.return_value = {
+            "result": {
+                "jobOpening": {
+                    "description": "<p>Software Engineering internship working with Python and React.</p>"
+                }
+            }
+        }
         detail_ok = MagicMock(status_code=200)
         detail_ok.json.return_value = {
             "result": {
@@ -426,18 +440,22 @@ class TestCodimiteScraper(unittest.TestCase):
                 }
             }
         }
-        mock_get.side_effect = [list_resp, detail_ok, detail_over]
+        mock_get.side_effect = [list_resp, detail_se, detail_ok, detail_over]
 
         jobs = self.scraper.scrape()
-        self.assertEqual(len(jobs), 2)
+        self.assertEqual(len(jobs), 3)
         self.assertEqual(jobs[0].title, "Intern - Business Analyst")
         self.assertEqual(jobs[0].company, "Codimite")
         self.assertEqual(jobs[0].url, "https://codimitepvt.bamboohr.com/careers/26")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
 
-        self.assertEqual(jobs[1].title, "Associate Software Engineer")
-        self.assertEqual(jobs[1].url, "https://codimitepvt.bamboohr.com/careers/98")
-        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+        self.assertEqual(jobs[1].title, "Intern/ Trainee SE")
+        self.assertEqual(jobs[1].url, "https://codimitepvt.bamboohr.com/careers/43")
+        self.assertEqual(jobs[1].alert_type, ALERT_TYPE_INTERNSHIP)
+
+        self.assertEqual(jobs[2].title, "Associate Software Engineer")
+        self.assertEqual(jobs[2].url, "https://codimitepvt.bamboohr.com/careers/98")
+        self.assertEqual(jobs[2].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
     @patch("requests.get")
     def test_scrape_html_fallback_openings_section(self, mock_get):
@@ -829,6 +847,90 @@ class TestNinetyNineXNestedHydration(unittest.TestCase):
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
         self.assertEqual(jobs[1].title, "Associate QA Engineer")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+
+class TestCoverageRegressions(unittest.TestCase):
+    """Regression tests for generic-title internships and missing role aliases."""
+
+    @patch("requests.get")
+    def test_dialog_matches_generic_internship_via_inline_details_and_ml_engineer(self, mock_get):
+        html_doc = """
+        <html><body>
+            <div class="hcm-jpp-job" data-rrf-code="R1">
+                <div class="hcm-jpp-name">Intern - Dialog Enterprise</div>
+                <div class="hcm-jpp-company">Dialog Axiata PLC</div>
+                <input id="hcm-jpp-description" value="Dashboard Development and Business Intelligence reporting using SQL and Power BI." />
+            </div>
+            <div class="hcm-jpp-job" data-rrf-code="R2">
+                <div class="hcm-jpp-name">Intern - Brand Management</div>
+                <div class="hcm-jpp-company">Dialog Axiata PLC</div>
+                <input id="hcm-jpp-description" value="Support marketing campaigns and help keep it on schedule." />
+            </div>
+            <div class="hcm-jpp-job" data-rrf-code="R3">
+                <div class="hcm-jpp-name">ML Engineer</div>
+                <div class="hcm-jpp-company">Dialog Axiata PLC</div>
+                <input id="hcm-jpp-description" value="Entry level role with 0-2 years of experience." />
+            </div>
+        </body></html>
+        """
+        mock_get.return_value = MagicMock(status_code=200, text=html_doc)
+        jobs = DialogScraper().scrape()
+        by_title = {j.title: j.alert_type for j in jobs}
+        self.assertEqual(
+            by_title,
+            {
+                "Intern - Dialog Enterprise": ALERT_TYPE_INTERNSHIP,
+                "ML Engineer": ALERT_TYPE_ENTRY_LEVEL,
+            },
+        )
+
+    @patch("requests.get")
+    def test_octave_matches_analytics_delivery_associate(self, mock_get):
+        list_html = """
+        <html><body>
+            <div class="career">
+                <div class="desig">Analytics Delivery Associate</div>
+                <a href="https://careers.keells.com/job/analytics-1">Apply</a>
+            </div>
+        </body></html>
+        """
+        detail_html = "<main><p>0-2 years experience in analytics delivery.</p></main>"
+        mock_get.side_effect = [
+            MagicMock(status_code=200, text=list_html),
+            MagicMock(status_code=200, text=detail_html),
+        ]
+        jobs = OctaveScraper().scrape()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].title, "Analytics Delivery Associate")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.Session")
+    @patch("requests.get")
+    def test_cargills_distinguishes_api_error_from_empty_confirmed(self, mock_get, mock_session_cls):
+        # First call: IsSuccessfull=false with no JobTypes metadata -> api_error
+        err_resp = MagicMock(status_code=200)
+        err_resp.json.return_value = {"Status": {"IsSuccessfull": False, "Message": "Session expired"}, "Vacancys": []}
+        mock_session = MagicMock()
+        mock_session.get.side_effect = [MagicMock(status_code=200), err_resp]
+        mock_session_cls.return_value = mock_session
+
+        scraper = CargillsScraper()
+        self.assertEqual(scraper.scrape(), [])
+        self.assertEqual(scraper.last_diagnostic.status, "api_error")
+
+        # Second call: Vacancys=[] with JobTypes populated -> empty_confirmed
+        empty_resp = MagicMock(status_code=200)
+        empty_resp.json.return_value = {
+            "Status": {"IsSuccessfull": False, "Message": None},
+            "Vacancys": [],
+            "JobTypes": [{"JobTypeName": "PERMANENT"}],
+        }
+        mock_session2 = MagicMock()
+        mock_session2.get.side_effect = [MagicMock(status_code=200), empty_resp]
+        mock_session_cls.return_value = mock_session2
+
+        self.assertEqual(scraper.scrape(), [])
+        self.assertEqual(scraper.last_diagnostic.status, "empty_confirmed")
 
 
 if __name__ == "__main__":

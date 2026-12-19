@@ -258,6 +258,63 @@ class TestOrchestration(unittest.TestCase):
             for p in patches:
                 p.stop()
 
+    @patch("main.send_email_notification")
+    @patch("main.save_seen_jobs")
+    @patch("main.load_seen_jobs", return_value=set())
+    @patch("main.PlaywrightScraper")
+    def test_run_scraper_writes_persistent_diagnostic_log_without_secrets(
+        self, mock_playwright_cls, _mock_load_seen, _mock_save_seen, _mock_send_email
+    ):
+        from scrapers.base import STATUS_BLOCKED, PortalDiagnostic
+        import logging
+
+        mock_playwright = MagicMock()
+        mock_playwright.name = "PlaywrightBrowser"
+        mock_playwright.scrape.return_value = []
+        mock_playwright.last_diagnostic = PortalDiagnostic(
+            portal_name="PlaywrightBrowser",
+            status=STATUS_BLOCKED,
+            http_status=403,
+            message="Virtusa returned HTTP 403 (access blocked).",
+        )
+        mock_playwright_cls.return_value = mock_playwright
+
+        patches = self._start_scraper_patches([])
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                history_path = os.path.join(tmpdir, "job_history.jsonl")
+                log_path = os.path.join(tmpdir, "logs", "scraper.log")
+                secret_env = {
+                    "GMAIL_APP_PASSWORD": "secret-app-password-xyz",
+                    "NOTIFY_EMAIL": "private-sub@example.com",
+                }
+                with patch.dict(os.environ, secret_env, clear=False), patch(
+                    "main.send_trend_report_email"
+                ):
+                    ok = run_scraper(history_file=history_path, log_file=log_path)
+
+                self.assertTrue(ok)
+                for h in logging.getLogger().handlers:
+                    h.flush()
+                with open(log_path, "r", encoding="utf-8") as fh:
+                    log_text = fh.read()
+
+                self.assertIn("Per-portal diagnostic summary:", log_text)
+                self.assertIn("[blocked] PlaywrightBrowser", log_text)
+                self.assertIn("DEGRADED PORTALS", log_text)
+                self.assertNotIn("secret-app-password-xyz", log_text)
+                self.assertNotIn("private-sub@example.com", log_text)
+
+                root = logging.getLogger()
+                abs_log = os.path.abspath(log_path)
+                for h in list(root.handlers):
+                    if getattr(h, "baseFilename", None) == abs_log:
+                        root.removeHandler(h)
+                        h.close()
+        finally:
+            for p in patches:
+                p.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

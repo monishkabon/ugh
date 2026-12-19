@@ -183,6 +183,34 @@ class TestSoftSoraScraper(unittest.TestCase):
         self.assertEqual(jobs[0].title, "Junior Backend Developer")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
+    @patch("requests.get")
+    def test_scrape_rest_404_logged_and_nextjs_talent_pool_empty_confirmed(self, mock_get):
+        rest_resp = MagicMock(status_code=404)
+        html_resp = MagicMock(
+            status_code=200,
+            text="<html><body><h1>CAREERS</h1><p>Build your career with SoftSora.</p><a>Join the talent pool</a></body></html>",
+        )
+        mock_get.side_effect = [rest_resp, html_resp]
+
+        with self.assertLogs(self.scraper.logger.name, level="WARNING") as cm:
+            jobs = self.scraper.scrape()
+
+        self.assertEqual(jobs, [])
+        self.assertTrue(any("404" in msg for msg in cm.output))
+        self.assertEqual(self.scraper.last_diagnostic.status, "empty_confirmed")
+
+    @patch("requests.get")
+    def test_scrape_nextjs_layout_mismatch_flagged(self, mock_get):
+        rest_resp = MagicMock(status_code=404)
+        html_resp = MagicMock(
+            status_code=200,
+            text="<html><body><h1>Home</h1><p>Unrecognized markup.</p></body></html>",
+        )
+        mock_get.side_effect = [rest_resp, html_resp]
+        jobs = self.scraper.scrape()
+        self.assertEqual(jobs, [])
+        self.assertEqual(self.scraper.last_diagnostic.status, "layout_mismatch")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -266,6 +266,40 @@ class TestLinkedInScraper(unittest.TestCase):
         self.assertEqual(jobs[0].title, "Graduate QA Engineer")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
+    @patch("scrapers.linkedin.time.sleep")
+    @patch("scrapers.linkedin.requests.Session")
+    def test_consolidated_queries_and_429_backoff_retry(self, mock_session_cls, mock_sleep):
+        default_scraper = LinkedInScraper()
+        # Consolidated boolean OR queries drastically reduce request volume vs 25 single terms
+        self.assertLessEqual(len(default_scraper.queries), 10)
+        self.assertTrue(any(" OR " in q for q in default_scraper.queries))
+
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        resp_429 = MagicMock(status_code=429)
+        resp_ok = MagicMock(status_code=200, text=SAMPLE_HTML_RESPONSE)
+        # First attempt returns 429, retry succeeds with 200
+        mock_session.get.side_effect = [resp_429, resp_ok]
+
+        scraper = LinkedInScraper(location="Sri Lanka", queries=["software intern"], max_retries=1)
+        jobs = scraper.scrape()
+        self.assertGreater(len(jobs), 0)
+        self.assertEqual(scraper.last_diagnostic.status, "ok")
+        mock_sleep.assert_called()
+
+    @patch("scrapers.linkedin.time.sleep")
+    @patch("scrapers.linkedin.requests.Session")
+    def test_persistent_429_marks_rate_limited_diagnostic(self, mock_session_cls, _mock_sleep):
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        mock_session.get.return_value = MagicMock(status_code=429)
+
+        scraper = LinkedInScraper(location="Sri Lanka", queries=["software intern"], max_retries=1)
+        jobs = scraper.scrape()
+        self.assertEqual(jobs, [])
+        self.assertEqual(scraper.last_diagnostic.status, "rate_limited")
+        self.assertEqual(scraper.last_diagnostic.http_status, 429)
+
 
 if __name__ == "__main__":
     unittest.main()

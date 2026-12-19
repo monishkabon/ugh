@@ -151,7 +151,16 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         detail_over = MagicMock(status_code=200, text="<html><body><p>3 years experience required.</p></body></html>")
         cat2_resp = MagicMock(status_code=200, text="<table></table>")
 
-        mock_get.side_effect = [cat1_resp, detail_ok, detail_over, cat2_resp]
+        def fake_get(url, *args, **kwargs):
+            if "FA=SDQ" in url:
+                return cat1_resp
+            if "FA=INK" in url:
+                return cat2_resp
+            if "jc=1001" in url:
+                return detail_ok
+            return detail_over
+
+        mock_get.side_effect = fake_get
 
         jobs = TopJobsScraper().scrape()
         self.assertEqual(len(jobs), 1)
@@ -292,6 +301,112 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0].title, "Graduate Software Engineer")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+
+    @patch("requests.get")
+    def test_topjobs_prioritizes_explicit_early_career_past_twenty_candidates(self, mock_get):
+        rows = []
+        for idx in range(1, 22):
+            rows.append(
+                f"""
+                <tr onclick="createAlert('1','01','10{idx:02d}','01','x')">
+                    <td><h1>Corp{idx}</h1><h2>Software Engineer {idx}</h2></td>
+                </tr>
+                """
+            )
+        # 22nd candidate has explicit early-career title signal
+        rows.append(
+            """
+            <tr onclick="createAlert('1','01','9999','01','x')">
+                <td><h1>TargetCorp</h1><h2>Associate Software Engineer</h2></td>
+            </tr>
+            """
+        )
+        cat1_html = f"<table>{''.join(rows)}</table>"
+        empty_html = "<table></table>"
+
+        def fake_get(url, *args, **kwargs):
+            if "FA=SDQ" in url:
+                return MagicMock(status_code=200, text=cat1_html)
+            if "FA=INK" in url:
+                return MagicMock(status_code=200, text=empty_html)
+            if "jc=9999" in url:
+                return MagicMock(
+                    status_code=200,
+                    text=(
+                        "<html><body>"
+                        "<p>Seems you have change your Email address! Do you wish to update your email address in topjobs profile? Yes No</p>"
+                        "<p>0-1 years experience required.</p>"
+                        "</body></html>"
+                    ),
+                )
+            return MagicMock(
+                status_code=200,
+                text="<html><body><p>5+ years experience required.</p></body></html>",
+            )
+
+        mock_get.side_effect = fake_get
+        scraper = TopJobsScraper()
+        scraper.max_detail_fetches = 5
+        jobs = scraper.scrape()
+        self.assertEqual([j.title for j in jobs], ["Associate Software Engineer"])
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+        self.assertGreaterEqual(scraper.last_diagnostic.detail_fetches_skipped_cap, 1)
+
+    @patch("requests.get")
+    def test_topjobs_strips_profile_modal_boilerplate(self, mock_get):
+        raw_html = (
+            "<html><body>"
+            "<div>× Seems you have change your Email address! Do you wish to update your email address in topjobs profile? Yes No</div>"
+            "<p>Actual job description: 0-2 years of Python experience.</p>"
+            "</body></html>"
+        )
+        cleaned = TopJobsScraper._clean_detail_text(raw_html)
+        self.assertNotIn("Seems you have change your Email address", cleaned)
+        self.assertIn("0-2 years of Python experience", cleaned)
+
+    @patch("scrapers.workday.time.sleep")
+    @patch("requests.post")
+    def test_workday_429_retry_and_rate_limited_status(self, mock_post, _mock_sleep):
+        resp_429 = MagicMock(status_code=429)
+        resp_429.raise_for_status.side_effect = requests.HTTPError("429 Too Many Requests", response=resp_429)
+        mock_post.return_value = resp_429
+
+        scraper = WorkdayScraper()
+        jobs = scraper.scrape()
+        self.assertEqual(jobs, [])
+        self.assertEqual(scraper.last_diagnostic.status, "rate_limited")
+        self.assertEqual(scraper.last_diagnostic.http_status, 429)
+
+    @patch("requests.get")
+    def test_codegen_empty_confirmed_and_layout_mismatch(self, mock_get):
+        empty_html = "<html><body><h3>Featured Roles</h3><p>No roles match your search.</p></body></html>"
+        mock_get.return_value = MagicMock(status_code=200, text=empty_html)
+        scraper = CodeGenScraper()
+        self.assertEqual(scraper.scrape(), [])
+        self.assertEqual(scraper.last_diagnostic.status, "empty_confirmed")
+
+        drift_html = "<html><body><h1>Welcome</h1><p>Something changed.</p></body></html>"
+        mock_get.return_value = MagicMock(status_code=200, text=drift_html)
+        self.assertEqual(scraper.scrape(), [])
+        self.assertEqual(scraper.last_diagnostic.status, "layout_mismatch")
+
+    @patch("playwright.sync_api.sync_playwright")
+    def test_playwright_detects_403_blocked_status(self, mock_sync_pw):
+        pw_cm = MagicMock()
+        mock_sync_pw.return_value = pw_cm
+        pw = pw_cm.__enter__.return_value
+        browser = pw.chromium.launch.return_value
+        context = browser.new_context.return_value
+        page = context.new_page.return_value
+        page.goto.return_value = MagicMock(status=403)
+        page.query_selector_all.return_value = []
+        page.inner_text.return_value = "Access Denied"
+
+        scraper = PlaywrightScraper()
+        jobs = scraper.scrape()
+        self.assertEqual(jobs, [])
+        self.assertEqual(scraper.last_diagnostic.status, "blocked")
+        self.assertEqual(scraper.last_diagnostic.http_status, 403)
 
 
 if __name__ == "__main__":
