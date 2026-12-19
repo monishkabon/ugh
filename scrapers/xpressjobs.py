@@ -1,11 +1,11 @@
 import urllib.parse
 import requests
-from typing import List, Set
+from typing import List, Set, Tuple
 
-from scrapers.base import BaseScraper, extract_dict_details
+from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper, extract_dict_details
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_early_career_candidate, is_relevant_job
+from utils.matcher import is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 
@@ -35,22 +35,48 @@ class XpressJobsScraper(BaseScraper):
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_job_ids: Set[str] = set()
-        detail_state = {"count": 0}
+        pending_candidates: List[Tuple[int, str, str, str, str]] = []
+        diag = self.reset_diagnostic()
+        any_success = False
 
         headers = dict(DEFAULT_HEADERS)
         headers["Accept"] = "application/json, text/plain, */*"
 
-        # 1. Fetch latest general job pages
-        for page in range(1, self.max_recent_pages + 1):
-            url = f"{self.BASE_SEARCH_URL}?page={page}&pageSize=100&sortBy=SortedCreateDate+DESC"
-            self._fetch_and_parse(url, headers, seen_job_ids, found_jobs, detail_state)
+        urls = [
+            f"{self.BASE_SEARCH_URL}?page={page}&pageSize=100&sortBy=SortedCreateDate+DESC"
+            for page in range(1, self.max_recent_pages + 1)
+        ] + [
+            f"{self.BASE_SEARCH_URL}?page=1&pageSize=100&keyword={urllib.parse.quote_plus(kw)}&sortBy=SortedCreateDate+DESC"
+            for kw in self.EARLY_CAREER_KEYWORDS
+        ]
 
-        # 2. Fetch keyword-targeted queries to catch internships and early-career roles beyond recent pages
-        for kw in self.EARLY_CAREER_KEYWORDS:
-            encoded_kw = urllib.parse.quote_plus(kw)
-            url = f"{self.BASE_SEARCH_URL}?page=1&pageSize=100&keyword={encoded_kw}&sortBy=SortedCreateDate+DESC"
-            self._fetch_and_parse(url, headers, seen_job_ids, found_jobs, detail_state)
+        for url in urls:
+            if self._fetch_and_parse(url, headers, seen_job_ids, found_jobs, pending_candidates):
+                any_success = True
 
+        pending_candidates.sort(key=lambda item: item[0])
+        for _, title, company, job_url, inline_details in pending_candidates:
+            details = inline_details
+            if not details:
+                if diag.detail_fetches_used < self.max_detail_fetches:
+                    details = self.fetch_detail_text(job_url, headers=DEFAULT_HEADERS)
+                else:
+                    diag.detail_fetches_skipped_cap += 1
+
+            job = self.build_classified_job(
+                title=title,
+                company=company,
+                url=job_url,
+                source=self.name,
+                details=details,
+            )
+            if job:
+                found_jobs.append(job)
+                diag.record_match(job.alert_type)
+            else:
+                diag.record_skip(self.classify_skip_reason(title, details=details))
+
+        self.finalize_diagnostic(empty_confirmed=any_success and diag.raw_count == 0)
         return found_jobs
 
     def _fetch_and_parse(
@@ -59,68 +85,69 @@ class XpressJobsScraper(BaseScraper):
         headers: dict,
         seen_job_ids: Set[str],
         found_jobs: List[Job],
-        detail_state: dict,
-    ) -> None:
+        pending_candidates: List[Tuple[int, str, str, str, str]],
+    ) -> bool:
+        diag = self.last_diagnostic
         try:
             response = requests.get(url, headers=headers, timeout=25)
+            diag.http_status = response.status_code
             response.raise_for_status()
             data = response.json()
 
             if not isinstance(data, list):
                 self.logger.warning(f"Unexpected response format from {url}: {type(data)}")
-                return
+                return False
 
             for item in data:
                 raw_id = item.get("jobId")
                 if not raw_id:
+                    diag.record_skip("incomplete")
                     continue
 
                 job_id_str = str(raw_id).strip()
                 if job_id_str in seen_job_ids:
+                    diag.record_skip("duplicate")
                     continue
                 seen_job_ids.add(job_id_str)
 
                 raw_title = item.get("jobTitle") or ""
                 title = clean_text(raw_title)
                 if not title:
+                    diag.record_skip("incomplete")
                     continue
 
+                diag.raw_count += 1
                 company = clean_text(item.get("organizationName") or "XpressJobs Listing")
                 job_url = f"{self.JOB_BASE_URL}/{job_id_str}"
 
                 if is_relevant_job(title):
-                    found_jobs.append(
-                        Job(
-                            title=title,
-                            company=company,
-                            url=job_url,
-                            source=self.name,
-                        )
+                    job = Job(
+                        title=title,
+                        company=company,
+                        url=job_url,
+                        source=self.name,
                     )
-                    continue
-
-                if not is_early_career_candidate(title):
-                    continue
-
-                details = extract_dict_details(item, self.DETAIL_FIELDS)
-                if not details and detail_state["count"] < self.max_detail_fetches:
-                    detail_state["count"] += 1
-                    details = self.fetch_detail_text(
-                        job_url,
-                        headers=DEFAULT_HEADERS,
-                    )
-
-                job = self.build_classified_job(
-                    title=title,
-                    company=company,
-                    url=job_url,
-                    source=self.name,
-                    details=details,
-                )
-                if job:
                     found_jobs.append(job)
+                    diag.record_match(job.alert_type)
+                    continue
+
+                if not self.needs_detail_evaluation(title):
+                    diag.record_skip(self.classify_skip_reason(title))
+                    continue
+
+                inline_details = extract_dict_details(item, self.DETAIL_FIELDS)
+                pending_candidates.append(
+                    (self.candidate_priority(title), title, company, job_url, inline_details)
+                )
+            return True
 
         except requests.RequestException as e:
             self.logger.error(f"Request failed for XpressJobs URL {url}: {e}")
+            if diag.raw_count == 0:
+                self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
+            return False
         except Exception as e:
             self.logger.error(f"Error parsing XpressJobs data from {url}: {e}")
+            if diag.raw_count == 0:
+                self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
+            return False

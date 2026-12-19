@@ -1,10 +1,15 @@
 import requests
-from typing import Any, List
+from typing import Any, List, Tuple
 
-from scrapers.base import BaseScraper, extract_dict_details, extract_html_detail_text
+from scrapers.base import (
+    STATUS_NETWORK_ERROR,
+    BaseScraper,
+    extract_dict_details,
+    extract_html_detail_text,
+)
 from models.job import ALERT_TYPE_INTERNSHIP, Job
 from utils.text import clean_text
-from utils.matcher import is_early_career_candidate, is_relevant_job, matches_role
+from utils.matcher import is_relevant_job, matches_role
 from config.settings import DEFAULT_HEADERS
 
 
@@ -60,13 +65,17 @@ class SmartRecruitersScraper(BaseScraper):
         offset = 0
         limit = 100
         has_more = True
-        detail_fetches = 0
+        diag = self.reset_diagnostic()
+        any_success = False
+        pending_candidates: List[Tuple[int, dict, str, str, str, str, str]] = []
 
         try:
             while has_more:
                 api_url = f"{self.BASE_API_URL}?offset={offset}&limit={limit}"
                 response = requests.get(api_url, headers=DEFAULT_HEADERS, timeout=30)
+                diag.http_status = response.status_code
                 response.raise_for_status()
+                any_success = True
                 data = response.json()
 
                 postings = data.get("content", [])
@@ -86,8 +95,10 @@ class SmartRecruitersScraper(BaseScraper):
                     city = clean_text(location.get("city", ""))
 
                     if not raw_title or not job_id:
+                        diag.record_skip("incomplete")
                         continue
 
+                    diag.raw_count += 1
                     job_url = f"https://careers.smartrecruiters.com/IFS1/{job_id}"
                     if city:
                         display_title = f"{raw_title} ({city})"
@@ -97,31 +108,34 @@ class SmartRecruitersScraper(BaseScraper):
                         display_title = raw_title
 
                     if is_relevant_job(raw_title):
-                        found_jobs.append(
-                            Job(
-                                title=display_title,
-                                company=company_name,
-                                url=job_url,
-                                source="IFS (SmartRecruiters)",
-                            )
+                        job = Job(
+                            title=display_title,
+                            company=company_name,
+                            url=job_url,
+                            source="IFS (SmartRecruiters)",
                         )
+                        found_jobs.append(job)
+                        diag.record_match(job.alert_type)
                         continue
 
                     inline_details = extract_dict_details(posting, ("description", "qualifications"))
                     if "employment type: intern" in inline_details.lower():
                         if matches_role(raw_title):
-                            found_jobs.append(
-                                Job(
-                                    title=display_title,
-                                    company=company_name,
-                                    url=job_url,
-                                    source="IFS (SmartRecruiters)",
-                                    alert_type=ALERT_TYPE_INTERNSHIP,
-                                )
+                            job = Job(
+                                title=display_title,
+                                company=company_name,
+                                url=job_url,
+                                source="IFS (SmartRecruiters)",
+                                alert_type=ALERT_TYPE_INTERNSHIP,
                             )
+                            found_jobs.append(job)
+                            diag.record_match(job.alert_type)
+                        else:
+                            diag.record_skip("non_role")
                         continue
 
-                    if not is_early_career_candidate(raw_title):
+                    if not self.needs_detail_evaluation(raw_title):
+                        diag.record_skip(self.classify_skip_reason(raw_title))
                         continue
 
                     lower_inline = inline_details.lower()
@@ -134,37 +148,62 @@ class SmartRecruitersScraper(BaseScraper):
                             "experience level: executive",
                         )
                     ):
+                        diag.record_skip("senior")
                         continue
 
-                    detail_text = ""
-                    if "jobAd" not in posting and detail_fetches < self.max_detail_fetches:
-                        detail_fetches += 1
-                        detail_text = self.fetch_detail_text(
-                            f"{self.BASE_API_URL}/{job_id}",
-                            json_extractor=self._extract_posting_detail,
+                    pending_candidates.append(
+                        (
+                            self.candidate_priority(raw_title),
+                            posting,
+                            job_id,
+                            raw_title,
+                            display_title,
+                            company_name,
+                            job_url,
                         )
-                    elif "jobAd" in posting:
-                        detail_text = self._extract_posting_detail(posting)
-
-                    combined_details = " ".join(p for p in (inline_details, detail_text) if p)
-                    job = self.build_classified_job(
-                        title=display_title,
-                        company=company_name,
-                        url=job_url,
-                        source="IFS (SmartRecruiters)",
-                        details=combined_details,
-                        match_title=raw_title,
                     )
-                    if job:
-                        found_jobs.append(job)
 
                 total_count = data.get("totalFound", 0)
                 offset += limit
                 has_more = offset < total_count
 
+            pending_candidates.sort(key=lambda item: item[0])
+            for _, posting, job_id, raw_title, display_title, company_name, job_url in pending_candidates:
+                inline_details = extract_dict_details(posting, ("description", "qualifications"))
+                detail_text = ""
+                if "jobAd" in posting:
+                    detail_text = self._extract_posting_detail(posting)
+                elif diag.detail_fetches_used < self.max_detail_fetches:
+                    detail_text = self.fetch_detail_text(
+                        f"{self.BASE_API_URL}/{job_id}",
+                        json_extractor=self._extract_posting_detail,
+                    )
+                else:
+                    diag.detail_fetches_skipped_cap += 1
+
+                combined_details = " ".join(p for p in (inline_details, detail_text) if p)
+                job = self.build_classified_job(
+                    title=display_title,
+                    company=company_name,
+                    url=job_url,
+                    source="IFS (SmartRecruiters)",
+                    details=combined_details,
+                    match_title=raw_title,
+                )
+                if job:
+                    found_jobs.append(job)
+                    diag.record_match(job.alert_type)
+                else:
+                    diag.record_skip(self.classify_skip_reason(raw_title, details=combined_details))
+
         except requests.RequestException as e:
             self.logger.error(f"IFS SmartRecruiters scrape failed: {e}")
+            if not any_success:
+                self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
         except Exception as e:
             self.logger.error(f"IFS SmartRecruiters parsing error: {e}")
+            if not any_success:
+                self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
 
+        self.finalize_diagnostic(empty_confirmed=any_success and diag.raw_count == 0)
         return found_jobs

@@ -4,10 +4,10 @@ from typing import Any, List, Set
 import requests
 from bs4 import BeautifulSoup
 
-from scrapers.base import BaseScraper, extract_dict_details, extract_html_detail_text
+from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper, extract_dict_details
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_early_career_candidate, is_relevant_job
+from utils.matcher import is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 
@@ -42,22 +42,29 @@ class CodimiteScraper(BaseScraper):
         found_jobs: List[Job],
         detail_fetcher,
     ) -> None:
-        if not title or not job_url or job_url in seen_urls:
+        diag = self.last_diagnostic
+        if not title or not job_url:
+            diag.record_skip("incomplete")
             return
+        diag.raw_count += 1
+        if job_url in seen_urls:
+            diag.record_skip("duplicate")
+            return
+        seen_urls.add(job_url)
 
         if is_relevant_job(title):
-            seen_urls.add(job_url)
-            found_jobs.append(
-                Job(
-                    title=title,
-                    company=self.COMPANY,
-                    url=job_url,
-                    source=self.name,
-                )
+            job = Job(
+                title=title,
+                company=self.COMPANY,
+                url=job_url,
+                source=self.name,
             )
+            found_jobs.append(job)
+            diag.record_match(job.alert_type)
             return
 
-        if not is_early_career_candidate(title):
+        if not self.needs_detail_evaluation(title):
+            diag.record_skip(self.classify_skip_reason(title))
             return
 
         details = detail_fetcher()
@@ -69,13 +76,15 @@ class CodimiteScraper(BaseScraper):
             details=details,
         )
         if job:
-            seen_urls.add(job_url)
             found_jobs.append(job)
+            diag.record_match(job.alert_type)
+        else:
+            diag.record_skip(self.classify_skip_reason(title, details=details))
 
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_urls: Set[str] = set()
-        detail_state = {"count": 0}
+        diag = self.reset_diagnostic()
 
         # Tier 1: Try BambooHR JSON API
         try:
@@ -83,6 +92,7 @@ class CodimiteScraper(BaseScraper):
             response = requests.get(
                 self.BAMBOOHR_LIST_URL, headers=rest_headers, timeout=20
             )
+            diag.http_status = response.status_code
             if response.status_code != 200:
                 raise requests.HTTPError(
                     f"HTTP {response.status_code}", response=response
@@ -94,6 +104,7 @@ class CodimiteScraper(BaseScraper):
                 raise ValueError("Unexpected BambooHR payload structure")
             if not results:
                 self.logger.info("Codimite BambooHR API returned 0 active postings.")
+                self.finalize_diagnostic(empty_confirmed=True, note="BambooHR API returned 0 active postings.")
                 return []
 
             for item in results:
@@ -102,6 +113,7 @@ class CodimiteScraper(BaseScraper):
                 job_id = clean_text(str(item.get("id") or ""))
                 title = clean_text(html.unescape(str(item.get("jobOpeningName") or "")))
                 if not job_id or not title:
+                    diag.record_skip("incomplete")
                     continue
 
                 job_url = f"{self.BAMBOOHR_JOB_BASE_URL}/{job_id}"
@@ -111,19 +123,21 @@ class CodimiteScraper(BaseScraper):
 
                 def _fetch_bamboohr_details(jid=job_id, meta=inline_meta) -> str:
                     detail_text = ""
-                    if detail_state["count"] < self.max_detail_fetches:
-                        detail_state["count"] += 1
+                    if diag.detail_fetches_used < self.max_detail_fetches:
                         detail_text = self.fetch_detail_text(
                             f"{self.BAMBOOHR_JOB_BASE_URL}/{jid}/detail",
                             headers=rest_headers,
                             json_extractor=self._extract_bamboohr_detail,
                         )
+                    else:
+                        diag.detail_fetches_skipped_cap += 1
                     return " ".join(part for part in (meta, detail_text) if part)
 
                 self._evaluate_candidate(
                     title, job_url, seen_urls, found_jobs, _fetch_bamboohr_details
                 )
 
+            self.finalize_diagnostic(empty_confirmed=diag.raw_count == 0)
             return found_jobs
         except requests.RequestException as e:
             self.logger.warning(f"Codimite BambooHR API failed, falling back to HTML: {e}")
@@ -135,6 +149,7 @@ class CodimiteScraper(BaseScraper):
             response = requests.get(
                 self.CAREERS_PAGE_URL, headers=DEFAULT_HEADERS, timeout=20
             )
+            diag.http_status = response.status_code
             response.raise_for_status()
             listing_html = response.text if isinstance(response.text, str) else ""
             soup = BeautifulSoup(listing_html, "html.parser")
@@ -144,15 +159,17 @@ class CodimiteScraper(BaseScraper):
                 title_el = card.select_one(".job-title") or card.find(["h3", "h2", "h4"])
                 link_el = card.find("a", href=True)
                 if not title_el or not link_el:
+                    diag.record_skip("incomplete")
                     continue
 
                 title = clean_text(html.unescape(title_el.get_text(" ", strip=True)))
                 job_url = urllib.parse.urljoin(self.CAREERS_PAGE_URL, link_el["href"].strip())
 
                 def _fetch_html_details(url=job_url) -> str:
-                    if url != self.CAREERS_PAGE_URL and detail_state["count"] < self.max_detail_fetches:
-                        detail_state["count"] += 1
-                        return self.fetch_detail_text(url, listing_html=listing_html)
+                    if url != self.CAREERS_PAGE_URL:
+                        if diag.detail_fetches_used < self.max_detail_fetches:
+                            return self.fetch_detail_text(url, listing_html=listing_html)
+                        diag.detail_fetches_skipped_cap += 1
                     return ""
 
                 self._evaluate_candidate(
@@ -161,7 +178,10 @@ class CodimiteScraper(BaseScraper):
 
         except requests.RequestException as e:
             self.logger.error(f"Codimite HTML scrape failed: {e}")
+            self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
         except Exception as e:
             self.logger.error(f"Codimite HTML parsing error: {e}")
+            self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
 
+        self.finalize_diagnostic()
         return found_jobs

@@ -4,10 +4,10 @@ from typing import List, Set
 import requests
 from bs4 import BeautifulSoup
 
-from scrapers.base import BaseScraper, extract_dict_details
+from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper, extract_dict_details
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_early_career_candidate, is_relevant_job
+from utils.matcher import is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 
@@ -34,34 +34,38 @@ class MitespScraper(BaseScraper):
         listing_html: str,
         seen_urls: Set[str],
         found_jobs: List[Job],
-        detail_state: dict,
     ) -> None:
-        if not title or not job_url or job_url in seen_urls:
+        diag = self.last_diagnostic
+        if not title or not job_url:
+            diag.record_skip("incomplete")
             return
+        diag.raw_count += 1
+        if job_url in seen_urls:
+            diag.record_skip("duplicate")
+            return
+        seen_urls.add(job_url)
 
         if is_relevant_job(title):
-            seen_urls.add(job_url)
-            found_jobs.append(
-                Job(
-                    title=title,
-                    company=self.COMPANY,
-                    url=job_url,
-                    source=self.name,
-                )
+            job = Job(
+                title=title,
+                company=self.COMPANY,
+                url=job_url,
+                source=self.name,
             )
+            found_jobs.append(job)
+            diag.record_match(job.alert_type)
             return
 
-        if not is_early_career_candidate(title):
+        if not self.needs_detail_evaluation(title):
+            diag.record_skip(self.classify_skip_reason(title))
             return
 
         details = inline_details
-        if (
-            not details
-            and job_url != self.CAREERS_PAGE_URL
-            and detail_state["count"] < self.max_detail_fetches
-        ):
-            detail_state["count"] += 1
-            details = self.fetch_detail_text(job_url, listing_html=listing_html)
+        if not details and job_url != self.CAREERS_PAGE_URL:
+            if diag.detail_fetches_used < self.max_detail_fetches:
+                details = self.fetch_detail_text(job_url, listing_html=listing_html)
+            else:
+                diag.detail_fetches_skipped_cap += 1
 
         job = self.build_classified_job(
             title=title,
@@ -71,13 +75,15 @@ class MitespScraper(BaseScraper):
             details=details,
         )
         if job:
-            seen_urls.add(job_url)
             found_jobs.append(job)
+            diag.record_match(job.alert_type)
+        else:
+            diag.record_skip(self.classify_skip_reason(title, details=details))
 
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_urls: Set[str] = set()
-        detail_state = {"count": 0}
+        diag = self.reset_diagnostic()
 
         # Tier 1: Try Manatal careers-page REST API
         try:
@@ -87,6 +93,7 @@ class MitespScraper(BaseScraper):
 
             while next_url and page_count < self.max_pages:
                 response = requests.get(next_url, headers=rest_headers, timeout=20)
+                diag.http_status = response.status_code
                 if response.status_code != 200:
                     if page_count == 0:
                         raise requests.HTTPError(
@@ -101,6 +108,7 @@ class MitespScraper(BaseScraper):
                 results = data["results"]
                 if not results and page_count == 0:
                     self.logger.info("MITESP REST API returned 0 active postings.")
+                    self.finalize_diagnostic(empty_confirmed=True, note="REST API returned 0 active postings.")
                     return []
 
                 for item in results:
@@ -119,12 +127,12 @@ class MitespScraper(BaseScraper):
                         "",
                         seen_urls,
                         found_jobs,
-                        detail_state,
                     )
 
                 next_url = data.get("next")
                 page_count += 1
 
+            self.finalize_diagnostic(empty_confirmed=diag.raw_count == 0)
             return found_jobs
         except requests.RequestException as e:
             self.logger.warning(f"MITESP REST API query failed, falling back to HTML: {e}")
@@ -134,6 +142,7 @@ class MitespScraper(BaseScraper):
         # Tier 2: Fallback to HTML parsing of careers-page listing
         try:
             response = requests.get(self.CAREERS_PAGE_URL, headers=DEFAULT_HEADERS, timeout=20)
+            diag.http_status = response.status_code
             response.raise_for_status()
             listing_html = response.text if isinstance(response.text, str) else ""
             soup = BeautifulSoup(listing_html, "html.parser")
@@ -144,6 +153,7 @@ class MitespScraper(BaseScraper):
                     link_elem = item.find("a", href=True)
                 title_elem = item.find(["h5", "h4", "h3", "h2", "a"])
                 if not link_elem or not title_elem:
+                    diag.record_skip("incomplete")
                     continue
 
                 title = clean_text(html.unescape(title_elem.get_text(" ", strip=True)))
@@ -156,12 +166,14 @@ class MitespScraper(BaseScraper):
                     listing_html,
                     seen_urls,
                     found_jobs,
-                    detail_state,
                 )
 
         except requests.RequestException as e:
             self.logger.error(f"MITESP HTML scrape failed: {e}")
+            self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
         except Exception as e:
             self.logger.error(f"MITESP HTML parsing error: {e}")
+            self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
 
+        self.finalize_diagnostic()
         return found_jobs
