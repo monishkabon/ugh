@@ -81,6 +81,15 @@ jobs:
           SEND_TREND_REPORT: ${{ (github.event.schedule == '37 3 1 * *' || github.event.inputs.send_trend_report == 'true') && 'true' || 'false' }}
         run: python main.py
 
+      - name: Upload scraper diagnostic logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: scraper-logs-${{ github.run_id }}
+          path: logs/scraper.log
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: Persist scraper state to state branch
         if: ${{ !cancelled() }}
         run: |

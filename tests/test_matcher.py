@@ -165,6 +165,100 @@ class TestMatcher(unittest.TestCase):
                     ALERT_TYPE_INTERNSHIP,
                 )
 
+    def test_role_aliases_and_abbreviations(self):
+        for title in [
+            "ML Engineer",
+            "AI/ML Ops Engineer",
+            "Analytics Delivery Associate",
+            "Data Analytics Intern",
+            "Junior SDET",
+            "Associate QE",
+            "Trainee Systems Engineer",
+            "IT Operations Intern",
+            "Robotics Intern",
+        ]:
+            with self.subTest(title=title):
+                self.assertIsNotNone(
+                    classify_job_alert_type(title, details="0-1 years experience")
+                )
+
+    def test_generic_title_internship_matches_via_details_without_it_stopword(self):
+        # Relevant BI/dashboard details should classify generic intern as internship
+        self.assertEqual(
+            classify_job_alert_type(
+                "Intern - Dialog Enterprise",
+                details="Sales Performance Monitoring (Business Intelligence): Dashboard Development with SQL.",
+            ),
+            ALERT_TYPE_INTERNSHIP,
+        )
+        self.assertTrue(
+            is_relevant_job(
+                "Intern - Dialog Enterprise",
+                details="Build Business Intelligence dashboards and data pipelines.",
+            )
+        )
+        # Non-tech internship whose prose uses English pronoun 'it' must NOT match
+        self.assertIsNone(
+            classify_job_alert_type(
+                "Intern - Human Resources",
+                details="Support onboarding coordination and help keep it running smoothly.",
+            )
+        )
+        self.assertFalse(
+            is_relevant_job(
+                "Intern - Brand Management",
+                details="Prepare creative briefs and coordinate it with external agencies.",
+            )
+        )
+
+    def test_dual_level_titles_require_early_career_evidence(self):
+        # Mixed non-senior / senior title eligible ONLY when details confirm <= 2 years or early-career
+        self.assertEqual(
+            classify_job_alert_type(
+                "IFS Software Engineer / Senior IFS Software Engineer (IGT1)",
+                details="Open to early career candidates with 0-2 years of experience.",
+            ),
+            ALERT_TYPE_ENTRY_LEVEL,
+        )
+        self.assertIsNone(
+            classify_job_alert_type(
+                "IFS Software Engineer / Senior IFS Software Engineer (IGT1)",
+                details="Requires 4+ years of enterprise software engineering experience.",
+            )
+        )
+        self.assertIsNone(
+            classify_job_alert_type(
+                "IFS Software Engineer / Senior IFS Software Engineer (IGT1)",
+                details="Join our global delivery team.",
+            )
+        )
+        # Purely senior slash title stays excluded even with <= 2 years
+        self.assertIsNone(
+            classify_job_alert_type(
+                "Senior / Lead Software Engineer",
+                details="0-2 years experience.",
+            )
+        )
+
+    def test_non_experience_degree_age_and_heritage_boilerplate(self):
+        self.assertIsNone(
+            assess_experience_eligibility(
+                "4-year Bachelor's degree in Computer Science. Minimum 18 years of age. Over 20 years of industry leadership."
+            )
+        )
+        self.assertTrue(
+            is_entry_level_job(
+                "Associate Software Engineer",
+                details="4-year Bachelor's degree required. 0-1 years of experience. Over 25 years of delivering excellence.",
+            )
+        )
+        self.assertTrue(
+            is_entry_level_job(
+                "Junior Data Analyst",
+                details="Bachelor's degree (3 to 4 years) in Statistics. Minimum 21 years of age.",
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

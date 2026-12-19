@@ -150,7 +150,28 @@ ROLE_KEYWORDS = [
     "engineering intern",
     "digitalization",
     "digital transformation",
+    "ml",
+    "ml engineer",
+    "ai/ml",
+    "analytics",
+    "data analytics",
+    "sdet",
+    "qe",
+    "systems engineer",
+    "it operations",
+    "robotics",
+    "software developer",
 ]
+
+# Ambiguous short terms excluded when matching role relevance inside free-form description text
+DETAIL_ROLE_STOPWORDS = frozenset({
+    "it",
+    "node",
+    "r&d",
+    "tech",
+    "technical",
+    "agile",
+})
 
 EARLY_CAREER_KEYWORDS = [
     "entry level",
