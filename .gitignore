@@ -7,4 +7,5 @@ job_history.jsonl
 .specify/
 .agents/
 specs/
+logs/
 .DS_Store

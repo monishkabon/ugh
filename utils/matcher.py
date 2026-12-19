@@ -3,6 +3,7 @@ from typing import Optional
 
 from config.settings import STRICT_ROLE_MATCH
 from config.keywords import (
+    DETAIL_ROLE_STOPWORDS,
     EARLY_CAREER_KEYWORDS,
     INTERN_KEYWORDS,
     ROLE_KEYWORDS,
@@ -23,6 +24,18 @@ _MULTI_WORD_ROLES = [k.lower() for k in ROLE_KEYWORDS if len(k.split()) > 1]
 # Precompile single-word role pattern with word boundaries to avoid false positives (e.g., 'it', 'qa')
 _SINGLE_WORD_ROLE_PATTERN = re.compile(
     r"\b(?:" + "|".join(re.escape(k) for k in _SINGLE_WORD_ROLES) + r")\b",
+    re.IGNORECASE,
+)
+
+# Prose-safe role patterns excluding ambiguous short terms when inspecting free-form descriptions
+_DETAIL_SINGLE_WORD_ROLES = [
+    k for k in _SINGLE_WORD_ROLES if k.lower() not in DETAIL_ROLE_STOPWORDS
+]
+_DETAIL_MULTI_WORD_ROLES = [
+    k for k in _MULTI_WORD_ROLES if k.lower() not in DETAIL_ROLE_STOPWORDS
+]
+_DETAIL_SINGLE_WORD_ROLE_PATTERN = re.compile(
+    r"\b(?:" + "|".join(re.escape(k) for k in _DETAIL_SINGLE_WORD_ROLES) + r")\b",
     re.IGNORECASE,
 )
 
@@ -116,8 +129,14 @@ _EXPERIENCE_LEAD_CONTEXT_RE = re.compile(
 )
 
 _NON_EXPERIENCE_FOLLOW_RE = re.compile(
-    r"^\s*(?:ago|old|in\s+business|of\s+(?:business|history|heritage|excellence|innovation)|"
-    r"contract|warranty|term|lease|guarantee)\b",
+    r"^\s*(?:ago|old|in\s+business|of\s+(?:age|business|history|heritage|excellence|innovation|"
+    r"industry|company|leadership|delivering|service|combined)|"
+    r"contract|warranty|term|lease|guarantee|bachelor'?s?|master'?s?|degree|diploma|academic|university)\b",
+    re.IGNORECASE,
+)
+
+_NON_EXPERIENCE_PRECEDE_RE = re.compile(
+    r"\b(?:bachelor'?s?|master'?s?|undergraduate|honou?rs?|degree|diploma)\s*(?:\(|of|:|\-)?\s*$",
     re.IGNORECASE,
 )
 
@@ -222,8 +241,9 @@ def assess_experience_eligibility(text: str) -> Optional[bool]:
         is_short_standalone = len(normalized.strip()) <= 30
         if not has_qualifier and not is_short_standalone:
             continue
-        trailing = normalized[m.end():m.end() + 30]
-        if _NON_EXPERIENCE_FOLLOW_RE.search(trailing):
+        trailing = normalized[m.end():m.end() + 40]
+        preceding = normalized[max(0, m.start() - 35):m.start()]
+        if _NON_EXPERIENCE_FOLLOW_RE.search(trailing) or _NON_EXPERIENCE_PRECEDE_RE.search(preceding):
             continue
         _consume_match(m)
 
@@ -261,11 +281,39 @@ def matches_role(job_title: str) -> bool:
     return any(phrase in title_lower for phrase in _MULTI_WORD_ROLES)
 
 
+def matches_role_in_details(details: str) -> bool:
+    """
+    Check if free-form posting details match a target tech/DS role while excluding
+    ambiguous English stop-words such as 'it'.
+    """
+    if not details or not isinstance(details, str):
+        return False
+    if _DETAIL_SINGLE_WORD_ROLE_PATTERN.search(details):
+        return True
+    details_lower = details.lower()
+    return any(phrase in details_lower for phrase in _DETAIL_MULTI_WORD_ROLES)
+
+
 def matches_senior_or_managerial(job_title: str) -> bool:
     """Check if a job title explicitly indicates a senior or managerial role."""
     if not job_title:
         return False
     return bool(_SENIOR_MANAGERIAL_PATTERN.search(job_title))
+
+
+def is_dual_level_title(job_title: str) -> bool:
+    """Return True when a title mixes a senior/managerial label with a non-senior target role segment."""
+    if not job_title or not matches_senior_or_managerial(job_title):
+        return False
+    if "/" not in job_title and "|" not in job_title:
+        return False
+    segments = [seg.strip() for seg in re.split(r"[/|]", job_title) if seg.strip()]
+    if len(segments) < 2:
+        return False
+    return any(
+        not matches_senior_or_managerial(seg) and matches_role(seg)
+        for seg in segments
+    )
 
 
 def matches_early_career(job_title: str, details: str = "") -> bool:
@@ -283,7 +331,7 @@ def is_early_career_candidate(job_title: str, strict: bool = STRICT_ROLE_MATCH) 
         return False
     if matches_internship(job_title):
         return False
-    if matches_senior_or_managerial(job_title):
+    if matches_senior_or_managerial(job_title) and not is_dual_level_title(job_title):
         return False
     if strict and not matches_role(job_title):
         return False
@@ -334,7 +382,7 @@ def is_relevant_job(
     if not matches_internship(job_title):
         return False
     if strict:
-        return matches_role(job_title)
+        return matches_role(job_title) or (bool(details) and matches_role_in_details(details))
     return True
 
 
@@ -347,10 +395,10 @@ def classify_job_alert_type(
     Classify a listing as 'internship', 'entry_level', or None.
     Existing internship matches always take precedence over entry-level classification.
     """
-    if is_relevant_job(job_title, strict=strict, mode="internship"):
+    if is_relevant_job(job_title, strict=strict, mode="internship", details=details):
         return ALERT_TYPE_INTERNSHIP
     if details and _STRUCTURED_INTERNSHIP_PATTERN.search(details):
-        if not strict or matches_role(job_title):
+        if not strict or matches_role(job_title) or matches_role_in_details(details):
             return ALERT_TYPE_INTERNSHIP
         return None
     if is_entry_level_job(job_title, details=details, strict=strict):
