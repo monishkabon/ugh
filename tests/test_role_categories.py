@@ -64,6 +64,38 @@ class TestRoleCategories(unittest.TestCase):
         self.assertEqual(classify_role_category("Trainee"), ROLE_UNCATEGORIZED)
         self.assertEqual(classify_role_category(""), ROLE_UNCATEGORIZED)
 
+    def test_upgraded_categories_for_se_uiux_qe_it_and_embedded(self):
+        upgraded_cases = [
+            ("Intern/ Trainee SE", ROLE_SOFTWARE_DEV),
+            ("Intern UI / UX", ROLE_SOFTWARE_DEV),
+            ("UI/UX Designer - Internship", ROLE_SOFTWARE_DEV),
+            ("Embedded Systems Engineer Intern", ROLE_SOFTWARE_DEV),
+            ("Associate Engineer / Engineering Intern, Power Platform", ROLE_SOFTWARE_DEV),
+            ("Intern - Quality Engineering (R276411)", ROLE_QA_TESTING),
+            ("Intern - Information Technology", ROLE_IT_SUPPORT),
+            ("Intern ? Information Technology (1)", ROLE_IT_SUPPORT),
+            ("IT Internship", ROLE_IT_SUPPORT),
+            ("Intern - IT (1)", ROLE_IT_SUPPORT),
+            ("IT Associate-Hardware (1)", ROLE_IT_SUPPORT),
+            ("Intern - Managed Services", ROLE_IT_SUPPORT),
+            ("Implementation Consultant - Trainee", ROLE_IT_SUPPORT),
+            ("Analytics Delivery Associate", ROLE_DATA_AI),
+        ]
+        for title, expected in upgraded_cases:
+            with self.subTest(title=title):
+                self.assertEqual(classify_role_category(title), expected)
+
+        # Ensure non-target business dev and clinical coding do not falsely classify as Software Development
+        self.assertEqual(classify_role_category("Business Development Intern"), ROLE_UNCATEGORIZED)
+        self.assertEqual(
+            classify_role_category("BPO Executives – Medical / Clinical Coding"),
+            ROLE_UNCATEGORIZED,
+        )
+        self.assertEqual(
+            classify_role_category("Process Associate - Data Digitizing (Non-IT Role)"),
+            ROLE_UNCATEGORIZED,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

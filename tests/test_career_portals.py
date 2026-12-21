@@ -871,6 +871,16 @@ class TestCoverageRegressions(unittest.TestCase):
                 <div class="hcm-jpp-company">Dialog Axiata PLC</div>
                 <input id="hcm-jpp-description" value="Entry level role with 0-2 years of experience." />
             </div>
+            <div class="hcm-jpp-job" data-rrf-code="R4">
+                <div class="hcm-jpp-name">Intern - Group Business Operations</div>
+                <div class="hcm-jpp-company">Dialog Axiata PLC</div>
+                <input id="hcm-jpp-description" value="Support digital transformation, project management, analytics, and office software." />
+            </div>
+            <div class="hcm-jpp-job" data-rrf-code="R5">
+                <div class="hcm-jpp-name">Intern - Converged Connectivity</div>
+                <div class="hcm-jpp-company">Dialog Axiata PLC</div>
+                <input id="hcm-jpp-description" value="Coordinate broadband rollouts using enterprise software and analytics." />
+            </div>
         </body></html>
         """
         mock_get.return_value = MagicMock(status_code=200, text=html_doc)
@@ -883,6 +893,9 @@ class TestCoverageRegressions(unittest.TestCase):
                 "ML Engineer": ALERT_TYPE_ENTRY_LEVEL,
             },
         )
+        by_job = {j.title: j for j in jobs}
+        self.assertTrue(by_job["Intern - Dialog Enterprise"].match_basis.startswith("detail_role:"))
+        self.assertTrue(by_job["ML Engineer"].match_basis.startswith("entry_level:"))
 
     @patch("requests.get")
     def test_octave_matches_analytics_delivery_associate(self, mock_get):

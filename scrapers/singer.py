@@ -7,7 +7,7 @@ from bs4 import BeautifulSoup
 from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_relevant_job
+from utils.matcher import classify_job_with_basis, is_relevant_job, matches_non_target_domain
 from config.settings import DEFAULT_HEADERS
 
 
@@ -74,11 +74,13 @@ class SingerScraper(BaseScraper):
                 seen_urls.add(job_url)
 
                 if is_relevant_job(title):
+                    _, basis = classify_job_with_basis(title)
                     job = Job(
                         title=title,
                         company=self.COMPANY,
                         url=job_url,
                         source=self.name,
+                        match_basis=basis,
                     )
                     found_jobs.append(job)
                     diag.record_match(job.alert_type)
@@ -87,7 +89,9 @@ class SingerScraper(BaseScraper):
                 work_type = clean_text(item.get("data-type") or "")
                 meta_details, body_details = self._extract_inline_details(item)
                 is_intern_type = work_type.lower() == "internship"
-                if not is_intern_type and not self.needs_detail_evaluation(title):
+                if matches_non_target_domain(title) or (
+                    not is_intern_type and not self.needs_detail_evaluation(title)
+                ):
                     diag.record_skip(self.classify_skip_reason(title))
                     continue
 

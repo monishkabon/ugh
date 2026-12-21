@@ -8,9 +8,11 @@ from services.job_history import JobObservation
 from services.notifier import (
     format_job_message,
     format_trend_digest_message,
+    format_weekly_report_message,
     send_trend_report_email,
+    send_weekly_report_email,
 )
-from services.trend_report import build_trend_report
+from services.trend_report import build_trend_report, build_weekly_report
 from utils.role_categories import ROLE_SOFTWARE_DEV
 
 
@@ -268,6 +270,86 @@ class TestNotifier(unittest.TestCase):
         body = format_trend_digest_message(report)
         self.assertIn("No Observation Data Yet", body)
         self.assertIn("job-posting-trends.html", body)
+
+    @patch("services.notifier.smtplib.SMTP_SSL")
+    @patch("services.notifier.GMAIL_APP_PASSWORD", "mock_password")
+    @patch("services.notifier.GMAIL_ADDRESS", "sender@gmail.com")
+    @patch("services.notifier.NOTIFY_EMAIL", "list1@example.com, list2@example.com")
+    @patch("services.notifier.TREND_REPORT_EMAIL", "personal@example.com")
+    def test_weekly_report_sent_only_to_personal_recipient_with_attachment(self, mock_smtp_ssl):
+        mock_server = MagicMock()
+        mock_smtp_ssl.return_value.__enter__.return_value = mock_server
+
+        now = datetime(2026, 12, 21, 3, 27, tzinfo=timezone.utc)
+        obs = [
+            JobObservation(
+                job_id="w1",
+                title="Software Engineering Intern",
+                company="WSO2",
+                url="https://wso2.com/jobs/1",
+                source="WSO2",
+                role_category=ROLE_SOFTWARE_DEV,
+                first_seen_at=datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc),
+                alert_type=ALERT_TYPE_INTERNSHIP,
+                match_basis="title_role:software engineering",
+            ),
+            JobObservation(
+                job_id="w2",
+                title="Associate Software Engineer",
+                company="Codimite",
+                url="https://codimite.ai/jobs/2",
+                source="Codimite",
+                role_category=ROLE_SOFTWARE_DEV,
+                first_seen_at=datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc),
+                alert_type=ALERT_TYPE_ENTRY_LEVEL,
+                match_basis="entry_level:software engineer:<=2yr_exp",
+            ),
+        ]
+        weekly_report = build_weekly_report(obs, reference_time=now)
+        success = send_weekly_report_email(weekly_report)
+        self.assertTrue(success)
+        self.assertEqual(mock_server.sendmail.call_count, 1)
+
+        from_addr, to_addrs, raw_msg = mock_server.sendmail.call_args[0]
+        self.assertEqual(from_addr, "sender@gmail.com")
+        self.assertEqual(to_addrs, ["personal@example.com"])
+        self.assertNotIn("list1@example.com", raw_msg)
+        self.assertNotIn("list2@example.com", raw_msg)
+
+        parsed = email.message_from_string(raw_msg)
+        self.assertEqual(parsed["To"], "personal@example.com")
+        subject = str(email.header.make_header(email.header.decode_header(parsed["Subject"])))
+        self.assertIn("Weekly Job Posting Report", subject)
+        attachments = [
+            part
+            for part in parsed.walk()
+            if part.get_content_disposition() == "attachment"
+        ]
+        self.assertEqual(len(attachments), 1)
+        self.assertEqual(attachments[0].get_filename(), "weekly-job-report.html")
+        attached_html = attachments[0].get_payload(decode=True).decode("utf-8")
+        self.assertIn("<svg", attached_html)
+        self.assertIn("Software Engineering Intern", attached_html)
+
+    @patch("services.notifier.smtplib.SMTP_SSL")
+    @patch("services.notifier.GMAIL_APP_PASSWORD", "mock_password")
+    @patch("services.notifier.GMAIL_ADDRESS", "sender@gmail.com")
+    @patch("services.notifier.NOTIFY_EMAIL", "list1@example.com, list2@example.com")
+    def test_weekly_report_fails_without_fallback_when_personal_recipient_missing_or_invalid(
+        self, mock_smtp_ssl
+    ):
+        weekly_report = build_weekly_report(
+            [], reference_time=datetime(2026, 12, 21, 3, 27, tzinfo=timezone.utc)
+        )
+        for bad_recipient in ("", "invalid-email", "a@example.com, b@example.com"):
+            with self.subTest(recipient=bad_recipient):
+                with patch("services.notifier.TREND_REPORT_EMAIL", bad_recipient):
+                    self.assertFalse(send_weekly_report_email(weekly_report))
+        mock_smtp_ssl.assert_not_called()
+
+        empty_body = format_weekly_report_message(weekly_report)
+        self.assertIn("No Observation Data Yet", empty_body)
+        self.assertIn("weekly-job-report.html", empty_body)
 
 
 if __name__ == "__main__":

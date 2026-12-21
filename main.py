@@ -10,14 +10,20 @@ from typing import List, Optional
 from config.settings import JOB_HISTORY_FILE, SCRAPER_LOG_FILE
 from models.job import ALERT_TYPE_ENTRY_LEVEL, Job
 from scrapers.base import PortalDiagnostic
-from services.job_history import JobHistoryError, load_job_history, record_job_observations
+from services.job_history import (
+    JobHistoryError,
+    clean_job_history,
+    load_job_history,
+    record_job_observations,
+)
 from services.notifier import (
     format_job_message,
     send_email_notification,
     send_trend_report_email,
+    send_weekly_report_email,
 )
 from services.storage import load_seen_jobs, save_seen_jobs
-from services.trend_report import TrendReportError, build_trend_report
+from services.trend_report import TrendReportError, build_trend_report, build_weekly_report
 from utils.logging_config import format_portal_diagnostics, setup_logging
 from scrapers import (
     TopJobsScraper,
@@ -55,14 +61,28 @@ def _should_send_trend_report(send_trend_report: Optional[bool]) -> bool:
     return os.getenv("SEND_TREND_REPORT", "").strip().lower() in ("1", "true", "yes")
 
 
+def _should_send_weekly_report(send_weekly_report: Optional[bool]) -> bool:
+    if send_weekly_report is not None:
+        return bool(send_weekly_report)
+    return os.getenv("SEND_WEEKLY_REPORT", "").strip().lower() in ("1", "true", "yes")
+
+
+def _should_clean_history(clean_history: Optional[bool]) -> bool:
+    if clean_history is not None:
+        return bool(clean_history)
+    return os.getenv("CLEAN_JOB_HISTORY", "").strip().lower() in ("1", "true", "yes")
+
+
 def run_scraper(
     send_trend_report: Optional[bool] = None,
     history_file: Optional[str] = None,
     observed_at: Optional[datetime] = None,
     log_file: Optional[str] = None,
+    clean_history: Optional[bool] = None,
+    send_weekly_report: Optional[bool] = None,
 ) -> bool:
     """Main entry point — orchestrates concurrent scrapers, deduplicates, records history, and notifies."""
-    active_log_file = setup_logging(log_file=log_file or SCRAPER_LOG_FILE)
+    active_log_file = setup_logging(log_file=log_file)
     start_time = time.time()
     logger.info("=" * 60)
     logger.info("🚀 Starting Internship Job Scraper (Modular & Concurrent)")
@@ -179,10 +199,15 @@ def run_scraper(
     # 5. Persist seen jobs
     save_seen_jobs(seen_jobs)
 
-    # 6. Record first observations for trend history without blocking alerts
+    # 6. Optionally clean legacy/polluted history and record first observations without blocking alerts
     target_history_file = JOB_HISTORY_FILE if history_file is None else history_file
     history_ok = True
     try:
+        if _should_clean_history(clean_history):
+            kept_obs, removed_cnt, updated_cnt = clean_job_history(file_path=target_history_file)
+            logger.info(
+                f"🧹 Cleaned trend history: kept={len(kept_obs)}, removed={removed_cnt}, updated={updated_cnt}."
+            )
         new_observations = record_job_observations(
             all_found_jobs,
             file_path=target_history_file,
@@ -193,9 +218,34 @@ def run_scraper(
         history_ok = False
         logger.error(f"❌ Failed to record trend history: {e}")
 
-    # 7. Send monthly personal trend digest only when scheduled/requested
+    # 7. Send weekly personal report and/or monthly personal trend digest only when scheduled/requested
+    want_weekly = _should_send_weekly_report(send_weekly_report)
+    want_monthly = _should_send_trend_report(send_trend_report)
+    loaded_observations = None
+
+    weekly_ok = True
+    if want_weekly:
+        logger.info("\n📊 Generating weekly job posting report...")
+        if not history_ok:
+            weekly_ok = False
+            logger.error(
+                "❌ Weekly job report aborted: job history could not be read/updated cleanly."
+            )
+        else:
+            try:
+                loaded_observations = load_job_history(file_path=target_history_file)
+                weekly_report = build_weekly_report(
+                    loaded_observations, reference_time=observed_at
+                )
+                weekly_ok = send_weekly_report_email(weekly_report)
+                if not weekly_ok:
+                    logger.error("❌ Weekly job report email delivery failed.")
+            except (JobHistoryError, TrendReportError, Exception) as e:
+                weekly_ok = False
+                logger.error(f"❌ Weekly job report failed: {e}")
+
     trend_ok = True
-    if _should_send_trend_report(send_trend_report):
+    if want_monthly:
         logger.info("\n📊 Generating monthly job posting trends digest...")
         if not history_ok:
             trend_ok = False
@@ -204,7 +254,11 @@ def run_scraper(
             )
         else:
             try:
-                observations = load_job_history(file_path=target_history_file)
+                observations = (
+                    loaded_observations
+                    if loaded_observations is not None
+                    else load_job_history(file_path=target_history_file)
+                )
                 report = build_trend_report(observations, reference_time=observed_at)
                 trend_ok = send_trend_report_email(report)
                 if not trend_ok:
@@ -217,7 +271,7 @@ def run_scraper(
     logger.info("=" * 60)
     logger.info(f"🏁 Finished in {total_duration:.2f}s!")
     logger.info("=" * 60)
-    return history_ok and trend_ok
+    return history_ok and trend_ok and weekly_ok
 
 
 def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -228,11 +282,27 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=None,
         help="Generate and send the monthly personal job posting trends digest.",
     )
+    parser.add_argument(
+        "--send-weekly-report",
+        action="store_true",
+        default=None,
+        help="Generate and send the dedicated weekly personal job posting report.",
+    )
+    parser.add_argument(
+        "--clean-history",
+        action="store_true",
+        default=None,
+        help="Clean non-matching entries and re-classify existing job observation history in place.",
+    )
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = _parse_args()
-    ok = run_scraper(send_trend_report=args.send_trend_report)
+    ok = run_scraper(
+        send_trend_report=args.send_trend_report,
+        clean_history=args.clean_history,
+        send_weekly_report=args.send_weekly_report,
+    )
     if not ok:
         sys.exit(1)
