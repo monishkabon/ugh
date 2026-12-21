@@ -7,7 +7,7 @@ from bs4 import BeautifulSoup
 from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper, extract_html_detail_text
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_relevant_job
+from utils.matcher import classify_job_with_basis, is_relevant_job
 from config.settings import DEFAULT_HEADERS
 
 
@@ -89,11 +89,13 @@ class DialogScraper(BaseScraper):
 
                 if is_relevant_job(title):
                     seen_urls.add(job_url)
+                    _, basis = classify_job_with_basis(title)
                     job = Job(
                         title=title,
                         company=company,
                         url=job_url,
                         source=self.name,
+                        match_basis=basis,
                     )
                     found_jobs.append(job)
                     diag.record_match(job.alert_type)

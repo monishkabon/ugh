@@ -4,8 +4,10 @@ from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP
 from utils.matcher import (
     assess_experience_eligibility,
     classify_job_alert_type,
+    classify_job_with_basis,
     is_entry_level_job,
     is_relevant_job,
+    matches_non_target_domain,
 )
 
 
@@ -258,6 +260,98 @@ class TestMatcher(unittest.TestCase):
                 details="Bachelor's degree (3 to 4 years) in Statistics. Minimum 21 years of age.",
             )
         )
+
+    def test_rejects_non_target_internships_even_with_boilerplate_descriptions(self):
+        boilerplate_details = (
+            "Dialog and MAS are leaders in digital transformation and information technology. "
+            "Candidates will use Microsoft Office software, Excel analytics, data analytics, "
+            "business analysis, and project management tools. Open to Business or Computer Science undergraduates."
+        )
+        non_target_titles = [
+            "Intern - Human Resources",
+            "Human Resource Intern",
+            "Intern - Group HR",
+            "Finance & Accounting Intern",
+            "Junior Accountant/Internship",
+            "Internal Audit Intern",
+            "Marketing Intern",
+            "Intern - Digital Marketing",
+            "Social Media Intern",
+            "Content Production Intern",
+            "Management Trainee - Sales (Male)",
+            "Business Development Intern",
+            "Sales and Business Development Intern",
+            "Graphic Design Intern",
+            "Intern - Health & Safety",
+            "Intern - Sourcing",
+            "IT Procurement – Associate / Intern (Male)",
+            "Intern - Material Development",
+            "Intern - Autonomation",
+            "Intern - Product Development (1)",
+            "Intern - Research & Development",
+            "Intern - Project Management",
+            "Intern - Group Business Operations",
+            "Intern - Operations",
+            "Strategy Intern (Tai Labs)",
+            "Intern - Strategy and Program Management (R277781)",
+            "Intern - Business Process Re- engineering",
+            "Quantity Surveying Intern | Technical Officer Intern",
+            "Trainee - Science & Engineering (Soil Tech)",
+            "Electrician / Technical Associate",
+            "Technical Officer (Trainee)",
+            "Junior Executive - Technical",
+            "Business Associate - Knitting (Technical)",
+            "Executive - Product Development (Yarn Dye)",
+            "Assistant Lecturer - IT",
+            "BPO Executives – Medical / Clinical Coding (Colombo, Sri Lanka)",
+            "Process Associate - Data Digitizing (Non-IT Role) - (Night Shift) (2)",
+        ]
+        for title in non_target_titles:
+            with self.subTest(title=title):
+                self.assertFalse(is_relevant_job(title))
+                self.assertFalse(is_relevant_job(title, details=boilerplate_details))
+                self.assertIsNone(classify_job_alert_type(title, details=boilerplate_details))
+
+    def test_vague_internship_titles_require_high_precision_detail_keywords(self):
+        # Vague titles with only generic buzzwords must NOT match
+        generic_prose = (
+            "Join our digital transformation journey using modern office software, "
+            "analytics dashboards, coding mindset, and project management."
+        )
+        for vague_title in [
+            "Intern - Dialog Enterprise",
+            "Intern - Converged Connectivity",
+            "Intern - Innovation and Platform Business",
+            "Management Trainee",
+        ]:
+            with self.subTest(title=vague_title):
+                self.assertFalse(is_relevant_job(vague_title, details=generic_prose))
+                self.assertIsNone(classify_job_alert_type(vague_title, details=generic_prose))
+
+        # Vague titles whose description explicitly specifies a core technical role DO match with basis
+        alert_type, basis = classify_job_with_basis(
+            "Intern - Dialog Enterprise",
+            details="Work on Business Intelligence reporting and Power BI dashboards.",
+        )
+        self.assertEqual(alert_type, ALERT_TYPE_INTERNSHIP)
+        self.assertTrue(basis.startswith("detail_role:"))
+
+        # Legitimate combined titles with core technical roles override soft words like 'Operations' or 'Compliance'
+        self.assertTrue(is_relevant_job("Operations & IT Support Intern"))
+        self.assertTrue(is_relevant_job("IT Operations Intern"))
+        self.assertTrue(is_relevant_job("Trainee Business Analyst (Governance, Risk & Compliance)"))
+        self.assertFalse(is_relevant_job("Intern/ Trainee SE"))
+        self.assertTrue(
+            is_relevant_job(
+                "Intern/ Trainee SE",
+                details="Software Engineering internship working with Python and React.",
+            )
+        )
+        self.assertTrue(is_relevant_job("Intern UI / UX"))
+        self.assertTrue(is_relevant_job("Intern - Quality Engineering (R276411)"))
+        self.assertTrue(is_relevant_job("Data Science Intern"))
+        self.assertTrue(is_relevant_job("AI Intern"))
+        self.assertFalse(matches_non_target_domain("Operations & IT Support Intern"))
 
 
 if __name__ == "__main__":

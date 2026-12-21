@@ -6,7 +6,7 @@ from typing import Any, List, Tuple
 from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper, extract_dict_details
 from models.job import Job
 from utils.text import clean_text
-from utils.matcher import is_relevant_job
+from utils.matcher import classify_job_with_basis, is_relevant_job, matches_non_target_domain
 from config.settings import DEFAULT_HEADERS
 
 
@@ -77,12 +77,18 @@ class NinetyNineXScraper(BaseScraper):
                             continue
                         seen_urls.add(job_href)
 
-                        if is_relevant_job(job_name) or is_relevant_job(job_intro):
+                        if is_relevant_job(job_name) or (
+                            not matches_non_target_domain(job_name) and is_relevant_job(job_intro)
+                        ):
+                            _, basis = classify_job_with_basis(
+                                job_name if is_relevant_job(job_name) else job_intro
+                            )
                             job = Job(
                                 title=job_name,
                                 company="99x",
                                 url=job_href,
                                 source="99x",
+                                match_basis=basis,
                             )
                             found_jobs.append(job)
                             diag.record_match(job.alert_type)

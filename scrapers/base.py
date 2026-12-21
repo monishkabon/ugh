@@ -10,10 +10,12 @@ from config.settings import DEFAULT_HEADERS, DEFAULT_MAX_DETAIL_FETCHES as SETTI
 from models.job import ALERT_TYPE_ENTRY_LEVEL, Job
 from utils.matcher import (
     classify_job_alert_type,
+    classify_job_with_basis,
     is_early_career_candidate,
     is_relevant_job,
     matches_early_career,
     matches_internship,
+    matches_non_target_domain,
     matches_role,
     matches_senior_or_managerial,
 )
@@ -194,8 +196,8 @@ class BaseScraper(ABC):
 
     @staticmethod
     def needs_detail_evaluation(title: str) -> bool:
-        """True when a posting requires detail text to decide internship-domain or entry-level eligibility."""
-        if not title or is_relevant_job(title):
+        """True when a posting requires detail text to decide vague-internship domain or entry-level eligibility."""
+        if not title or is_relevant_job(title) or matches_non_target_domain(title):
             return False
         return matches_internship(title) or is_early_career_candidate(title)
 
@@ -238,7 +240,7 @@ class BaseScraper(ABC):
     ) -> Optional[Job]:
         """Classify a posting and return a Job when internship or entry-level rules match."""
         eval_title = match_title if match_title is not None else title
-        alert_type = classify_job_alert_type(eval_title, details=details)
+        alert_type, match_basis = classify_job_with_basis(eval_title, details=details)
         if not alert_type:
             return None
         return Job(
@@ -247,6 +249,7 @@ class BaseScraper(ABC):
             url=url,
             source=source,
             alert_type=alert_type,
+            match_basis=match_basis,
         )
 
     def fetch_detail_text(

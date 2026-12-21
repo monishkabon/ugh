@@ -4,16 +4,21 @@ import tempfile
 import time
 import unittest
 
-from services.job_history import JobObservation
+from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP
+from services.job_history import ALERT_TYPE_UNKNOWN, JobObservation
 from services.trend_report import (
     ALL_CATEGORIES_KEY,
     TrendReportError,
+    WeeklyReport,
     build_trend_report,
+    build_weekly_report,
     format_comparison_text,
     write_trend_report,
 )
 from utils.role_categories import (
+    ROLE_CYBERSECURITY,
     ROLE_DATA_AI,
+    ROLE_QA_TESTING,
     ROLE_SOFTWARE_DEV,
     ROLE_UNCATEGORIZED,
 )
@@ -160,6 +165,142 @@ class TestTrendReport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             with self.assertRaises(TrendReportError):
                 write_trend_report("<html></html>", tmpdir)
+
+    def test_build_weekly_report_splits_categories_sources_zero_weeks_and_legacy(self):
+        # Reference run: Monday 2026-12-21 03:27 UTC
+        # W1 (2026-11-30): 1 legacy unknown-type Software observation
+        # W2 (2026-12-07): 0 observations (explicit zero-count week!)
+        # W3 (2026-12-14): Target completed week -> 2 internships + 1 entry_level + 1 unknown = 4
+        # W4 (2026-12-21): Current in-progress week -> 1 internship
+        obs = [
+            JobObservation(
+                job_id="leg-1",
+                title="Software Engineer Intern",
+                company="LegacyCorp",
+                url="https://example.com/leg1",
+                source="TopJobs",
+                role_category=ROLE_SOFTWARE_DEV,
+                first_seen_at=datetime(2026, 12, 2, 9, 0, tzinfo=timezone.utc),
+            ),
+            JobObservation(
+                job_id="w3-1",
+                title="Intern - Offensive Security",
+                company="NodeRisk",
+                url="https://rooster.jobs/jobs/515464",
+                source="Rooster",
+                role_category=ROLE_CYBERSECURITY,
+                first_seen_at=datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc),
+                alert_type=ALERT_TYPE_INTERNSHIP,
+                match_basis="title_role:security",
+            ),
+            JobObservation(
+                job_id="w3-2",
+                title="QA Engineer Intern",
+                company="Ceylon Digital",
+                url="https://linkedin.com/jobs/view/2",
+                source="LinkedIn",
+                role_category=ROLE_QA_TESTING,
+                first_seen_at=datetime(2026, 12, 17, 14, 0, tzinfo=timezone.utc),
+                alert_type=ALERT_TYPE_INTERNSHIP,
+                match_basis="title_role:qa",
+            ),
+            JobObservation(
+                job_id="w3-3",
+                title="Associate Data Analyst",
+                company="Codimite",
+                url="https://codimite.ai/jobs/3",
+                source="Codimite",
+                role_category=ROLE_DATA_AI,
+                first_seen_at=datetime(2026, 12, 18, 11, 0, tzinfo=timezone.utc),
+                alert_type=ALERT_TYPE_ENTRY_LEVEL,
+                match_basis="entry_level:data analyst:<=2yr_exp",
+            ),
+            JobObservation(
+                job_id="w3-4",
+                title="Legacy Software Intern",
+                company="OldCo",
+                url="https://rooster.jobs/jobs/4",
+                source="Rooster",
+                role_category=ROLE_SOFTWARE_DEV,
+                first_seen_at=datetime(2026, 12, 19, 8, 0, tzinfo=timezone.utc),
+                alert_type=ALERT_TYPE_UNKNOWN,
+                match_basis="",
+            ),
+            JobObservation(
+                job_id="w4-1",
+                title="Web Developer Intern",
+                company="Durowave",
+                url="https://linkedin.com/jobs/view/5",
+                source="LinkedIn",
+                role_category=ROLE_SOFTWARE_DEV,
+                first_seen_at=datetime(2026, 12, 21, 1, 0, tzinfo=timezone.utc),
+                alert_type=ALERT_TYPE_INTERNSHIP,
+                match_basis="title_role:web develop",
+            ),
+        ]
+        ref_now = datetime(2026, 12, 21, 3, 27, tzinfo=timezone.utc)
+        weekly = build_weekly_report(obs, reference_time=ref_now)
+        self.assertIsInstance(weekly, WeeklyReport)
+        self.assertEqual(weekly.total_observations, 6)
+        self.assertIsNotNone(weekly.target_week)
+        self.assertEqual(weekly.target_week.key, "2026-12-14")
+        self.assertFalse(weekly.target_week.is_in_progress)
+
+        # Contiguous weeks include zero-count week 2026-12-07
+        self.assertEqual(
+            [p.key for p in weekly.weekly_periods],
+            ["2026-11-30", "2026-12-07", "2026-12-14", "2026-12-21"],
+        )
+        self.assertEqual(weekly.weekly_totals, (1, 0, 4, 1))
+
+        # Target-week splits sum to target_week_total == 4
+        self.assertEqual(weekly.target_week_total, 4)
+        self.assertEqual(
+            weekly.target_week_by_alert_type,
+            {
+                ALERT_TYPE_INTERNSHIP: 2,
+                ALERT_TYPE_ENTRY_LEVEL: 1,
+                ALERT_TYPE_UNKNOWN: 1,
+            },
+        )
+        self.assertEqual(sum(weekly.target_week_by_alert_type.values()), weekly.target_week_total)
+        self.assertEqual(sum(weekly.target_week_by_category.values()), weekly.target_week_total)
+        self.assertEqual(sum(weekly.target_week_by_source.values()), weekly.target_week_total)
+        self.assertEqual(weekly.target_week_by_source["Rooster"], 2)
+        self.assertEqual(weekly.target_week_by_source["LinkedIn"], 1)
+        self.assertEqual(weekly.target_week_by_source["Codimite"], 1)
+        self.assertEqual(len(weekly.target_week_jobs), 4)
+
+        # Weekly comparison vs prior zero-count week W2 (diff +4, no %)
+        self.assertIsNotNone(weekly.weekly_comparison)
+        self.assertEqual(weekly.weekly_comparison.previous_count, 0)
+        self.assertEqual(weekly.weekly_comparison.diff_from_previous, 4)
+
+        # HTML assertions: SVG chart, target-week jobs table, legacy basis label
+        self.assertIn("<svg", weekly.html_report)
+        self.assertIn("2026-12-14 to 2026-12-20", weekly.html_report)
+        self.assertIn("2026-12-07 to 2026-12-13", weekly.html_report)
+        self.assertIn("Intern - Offensive Security", weekly.html_report)
+        self.assertIn("Associate Data Analyst", weekly.html_report)
+        self.assertIn("title_role:security", weekly.html_report)
+        self.assertIn("legacy", weekly.html_report.lower())
+
+    def test_build_weekly_report_empty_history_and_zero_target_week(self):
+        ref_now = datetime(2026, 12, 21, 3, 27, tzinfo=timezone.utc)
+        empty_weekly = build_weekly_report([], reference_time=ref_now)
+        self.assertEqual(empty_weekly.total_observations, 0)
+        self.assertIsNone(empty_weekly.target_week)
+        self.assertIn("No Observation Data Available Yet", empty_weekly.html_report)
+
+        # History exists from 2 weeks ago, but latest completed week had 0 jobs
+        older_obs = [
+            _obs("old-1", ROLE_SOFTWARE_DEV, datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc))
+        ]
+        zero_target = build_weekly_report(older_obs, reference_time=ref_now)
+        self.assertEqual(zero_target.target_week.key, "2026-12-14")
+        self.assertEqual(zero_target.target_week_total, 0)
+        self.assertEqual(len(zero_target.target_week_jobs), 0)
+        self.assertIn("No new qualifying postings were observed during this week", zero_target.html_report)
 
 
 if __name__ == "__main__":

@@ -1,17 +1,27 @@
 from datetime import datetime, timezone
+import logging
 import os
 import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 
-from models.job import ALERT_TYPE_ENTRY_LEVEL, Job
+from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
 from main import run_scraper
 import scrapers
 from services.job_history import load_job_history
 
 
+def _cleanup_log_handler(log_path: str) -> None:
+    root = logging.getLogger()
+    abs_log = os.path.abspath(log_path)
+    for h in list(root.handlers):
+        if getattr(h, "baseFilename", None) == abs_log:
+            root.removeHandler(h)
+            h.close()
+
+
 class TestOrchestration(unittest.TestCase):
-    """Integration tests verifying orchestration, history recording, monthly gating, and recipient isolation."""
+    """Integration tests verifying orchestration, history recording, weekly/monthly gating, and recipient/log isolation."""
 
     def _start_scraper_patches(self, mas_jobs=None):
         scraper_classes = [
@@ -70,21 +80,31 @@ class TestOrchestration(unittest.TestCase):
             company="MAS Holdings",
             url="https://egmh.fa.us6.oraclecloud.com/job/21399",
             source="MAS Holdings",
+            match_basis="title_role:digitalization",
         )
 
         patches = self._start_scraper_patches([mas_job])
         try:
             with tempfile.TemporaryDirectory() as tmpdir:
                 history_path = os.path.join(tmpdir, "job_history.jsonl")
-                with patch("main.send_trend_report_email") as mock_send_trend:
-                    ok = run_scraper(history_file=history_path)
+                log_path = os.path.join(tmpdir, "logs", "scraper.log")
+                try:
+                    with patch("main.send_trend_report_email") as mock_send_trend, patch(
+                        "main.send_weekly_report_email"
+                    ) as mock_send_weekly:
+                        ok = run_scraper(history_file=history_path, log_file=log_path)
 
-                self.assertTrue(ok)
-                mock_send_trend.assert_not_called()
+                    self.assertTrue(ok)
+                    mock_send_trend.assert_not_called()
+                    mock_send_weekly.assert_not_called()
 
-                saved_history = load_job_history(history_path)
-                self.assertEqual(len(saved_history), 1)
-                self.assertEqual(saved_history[0].job_id, mas_job.job_id)
+                    saved_history = load_job_history(history_path)
+                    self.assertEqual(len(saved_history), 1)
+                    self.assertEqual(saved_history[0].job_id, mas_job.job_id)
+                    self.assertEqual(saved_history[0].alert_type, ALERT_TYPE_INTERNSHIP)
+                    self.assertEqual(saved_history[0].match_basis, "title_role:digitalization")
+                finally:
+                    _cleanup_log_handler(log_path)
 
             mock_save_seen.assert_called_once()
             saved_seen = mock_save_seen.call_args[0][0]
@@ -122,8 +142,17 @@ class TestOrchestration(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmpdir:
                 history_path = os.path.join(tmpdir, "job_history.jsonl")
+                log_path = os.path.join(tmpdir, "logs", "scraper.log")
                 now = datetime(2026, 12, 7, 3, 37, tzinfo=timezone.utc)
-                ok = run_scraper(send_trend_report=True, history_file=history_path, observed_at=now)
+                try:
+                    ok = run_scraper(
+                        send_trend_report=True,
+                        history_file=history_path,
+                        observed_at=now,
+                        log_file=log_path,
+                    )
+                finally:
+                    _cleanup_log_handler(log_path)
 
             self.assertTrue(ok)
             mock_send_alert.assert_not_called()
@@ -134,18 +163,81 @@ class TestOrchestration(unittest.TestCase):
             for p in patches:
                 p.stop()
 
+    @patch("main.send_weekly_report_email", return_value=True)
     @patch("main.send_trend_report_email")
     @patch("main.send_email_notification")
     @patch("main.save_seen_jobs")
     @patch("main.load_seen_jobs", return_value=set())
     @patch("main.PlaywrightScraper")
-    def test_corrupt_history_aborts_trend_digest_without_blocking_alerts(
+    def test_weekly_run_cleans_history_and_sends_weekly_report(
+        self,
+        mock_playwright_cls,
+        _mock_load_seen,
+        _mock_save_seen,
+        mock_send_alert,
+        mock_send_trend,
+        mock_send_weekly,
+    ):
+        mock_playwright = MagicMock()
+        mock_playwright.name = "Playwright"
+        mock_playwright.scrape.return_value = []
+        mock_playwright_cls.return_value = mock_playwright
+
+        patches = self._start_scraper_patches([])
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                history_path = os.path.join(tmpdir, "job_history.jsonl")
+                log_path = os.path.join(tmpdir, "logs", "scraper.log")
+                with open(history_path, "w", encoding="utf-8") as handle:
+                    handle.write(
+                        '{"job_id":"valid-qe","title":"Intern - Quality Engineering","company":"Sysco LABS",'
+                        '"url":"https://sysco/1","source":"Sysco LABS (Workday)",'
+                        '"role_category":"Uncategorized","first_seen_at":"2026-12-16T08:00:00+00:00"}\n'
+                        '{"job_id":"bad-hr","title":"Intern - Human Resources","company":"MAS",'
+                        '"url":"https://mas/hr","source":"MAS Holdings",'
+                        '"role_category":"Uncategorized","first_seen_at":"2026-12-16T09:00:00+00:00"}\n'
+                    )
+                now = datetime(2026, 12, 21, 3, 27, tzinfo=timezone.utc)
+                try:
+                    ok = run_scraper(
+                        send_weekly_report=True,
+                        clean_history=True,
+                        history_file=history_path,
+                        observed_at=now,
+                        log_file=log_path,
+                    )
+                    loaded = load_job_history(history_path)
+                finally:
+                    _cleanup_log_handler(log_path)
+
+                self.assertTrue(ok)
+                self.assertEqual(len(loaded), 1)
+                self.assertEqual(loaded[0].job_id, "valid-qe")
+                self.assertEqual(loaded[0].role_category, "QA/Testing")
+
+                mock_send_alert.assert_not_called()
+                mock_send_trend.assert_not_called()
+                mock_send_weekly.assert_called_once()
+                weekly_report = mock_send_weekly.call_args[0][0]
+                self.assertEqual(weekly_report.target_week_total, 1)
+        finally:
+            for p in patches:
+                p.stop()
+
+    @patch("main.send_weekly_report_email")
+    @patch("main.send_trend_report_email")
+    @patch("main.send_email_notification")
+    @patch("main.save_seen_jobs")
+    @patch("main.load_seen_jobs", return_value=set())
+    @patch("main.PlaywrightScraper")
+    def test_corrupt_history_aborts_reports_without_blocking_alerts(
         self,
         mock_playwright_cls,
         _mock_load_seen,
         mock_save_seen,
         mock_send_alert,
         mock_send_trend,
+        mock_send_weekly,
     ):
         mock_playwright = MagicMock()
         mock_playwright.name = "Playwright"
@@ -162,15 +254,25 @@ class TestOrchestration(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmpdir:
                 corrupt_history = os.path.join(tmpdir, "job_history.jsonl")
+                log_path = os.path.join(tmpdir, "logs", "scraper.log")
                 with open(corrupt_history, "w", encoding="utf-8") as handle:
                     handle.write("{corrupt-line\n")
 
-                ok = run_scraper(send_trend_report=True, history_file=corrupt_history)
+                try:
+                    ok = run_scraper(
+                        send_trend_report=True,
+                        send_weekly_report=True,
+                        history_file=corrupt_history,
+                        log_file=log_path,
+                    )
+                finally:
+                    _cleanup_log_handler(log_path)
 
             self.assertFalse(ok)
             mock_send_alert.assert_called_once()
             mock_save_seen.assert_called_once()
             mock_send_trend.assert_not_called()
+            mock_send_weekly.assert_not_called()
         finally:
             for p in patches:
                 p.stop()
@@ -186,8 +288,12 @@ class TestOrchestration(unittest.TestCase):
             content = handle.read()
 
         self.assertIn("cron: '17 * * * *'", content)
+        self.assertIn("cron: '27 3 * * 1'", content)
         self.assertIn("cron: '37 3 1 * *'", content)
         self.assertIn("monthly personal trend report digest", content.lower())
+        self.assertIn("send_weekly_report", content)
+        self.assertIn("SEND_WEEKLY_REPORT", content)
+        self.assertIn("CLEAN_JOB_HISTORY", content)
         self.assertIn("TREND_REPORT_EMAIL", content)
         self.assertIn("SEND_TREND_REPORT", content)
         self.assertIn("job_history.jsonl", content)
@@ -231,15 +337,21 @@ class TestOrchestration(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmpdir:
                 history_path = os.path.join(tmpdir, "job_history.jsonl")
-                with patch("main.send_trend_report_email"):
-                    ok = run_scraper(history_file=history_path)
+                log_path = os.path.join(tmpdir, "logs", "scraper.log")
+                try:
+                    with patch("main.send_trend_report_email"), patch(
+                        "main.send_weekly_report_email"
+                    ):
+                        ok = run_scraper(history_file=history_path, log_file=log_path)
 
-                self.assertTrue(ok)
-                saved_history = load_job_history(history_path)
-                self.assertEqual(
-                    {obs.job_id for obs in saved_history},
-                    {seen_entry_job.job_id, new_entry_job.job_id, new_intern_job.job_id},
-                )
+                    self.assertTrue(ok)
+                    saved_history = load_job_history(history_path)
+                    self.assertEqual(
+                        {obs.job_id for obs in saved_history},
+                        {seen_entry_job.job_id, new_entry_job.job_id, new_intern_job.job_id},
+                    )
+                finally:
+                    _cleanup_log_handler(log_path)
 
             saved_seen = mock_save_seen.call_args[0][0]
             self.assertIn(new_entry_job.job_id, saved_seen)
@@ -266,7 +378,6 @@ class TestOrchestration(unittest.TestCase):
         self, mock_playwright_cls, _mock_load_seen, _mock_save_seen, _mock_send_email
     ):
         from scrapers.base import STATUS_BLOCKED, PortalDiagnostic
-        import logging
 
         mock_playwright = MagicMock()
         mock_playwright.name = "PlaywrightBrowser"
@@ -288,29 +399,25 @@ class TestOrchestration(unittest.TestCase):
                     "GMAIL_APP_PASSWORD": "secret-app-password-xyz",
                     "NOTIFY_EMAIL": "private-sub@example.com",
                 }
-                with patch.dict(os.environ, secret_env, clear=False), patch(
-                    "main.send_trend_report_email"
-                ):
-                    ok = run_scraper(history_file=history_path, log_file=log_path)
+                try:
+                    with patch.dict(os.environ, secret_env, clear=False), patch(
+                        "main.send_trend_report_email"
+                    ), patch("main.send_weekly_report_email"):
+                        ok = run_scraper(history_file=history_path, log_file=log_path)
 
-                self.assertTrue(ok)
-                for h in logging.getLogger().handlers:
-                    h.flush()
-                with open(log_path, "r", encoding="utf-8") as fh:
-                    log_text = fh.read()
+                    self.assertTrue(ok)
+                    for h in logging.getLogger().handlers:
+                        h.flush()
+                    with open(log_path, "r", encoding="utf-8") as fh:
+                        log_text = fh.read()
 
-                self.assertIn("Per-portal diagnostic summary:", log_text)
-                self.assertIn("[blocked] PlaywrightBrowser", log_text)
-                self.assertIn("DEGRADED PORTALS", log_text)
-                self.assertNotIn("secret-app-password-xyz", log_text)
-                self.assertNotIn("private-sub@example.com", log_text)
-
-                root = logging.getLogger()
-                abs_log = os.path.abspath(log_path)
-                for h in list(root.handlers):
-                    if getattr(h, "baseFilename", None) == abs_log:
-                        root.removeHandler(h)
-                        h.close()
+                    self.assertIn("Per-portal diagnostic summary:", log_text)
+                    self.assertIn("[blocked] PlaywrightBrowser", log_text)
+                    self.assertIn("DEGRADED PORTALS", log_text)
+                    self.assertNotIn("secret-app-password-xyz", log_text)
+                    self.assertNotIn("private-sub@example.com", log_text)
+                finally:
+                    _cleanup_log_handler(log_path)
         finally:
             for p in patches:
                 p.stop()

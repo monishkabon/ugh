@@ -7,10 +7,21 @@ import html
 import os
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from services.job_history import JobObservation
+from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP
+from services.job_history import ALERT_TYPE_UNKNOWN, JobObservation
 from utils.role_categories import ROLE_CATEGORIES
 
 ALL_CATEGORIES_KEY = "All Categories"
+ALERT_TYPES_ORDER: Tuple[str, ...] = (
+    ALERT_TYPE_INTERNSHIP,
+    ALERT_TYPE_ENTRY_LEVEL,
+    ALERT_TYPE_UNKNOWN,
+)
+_ALERT_TYPE_LABELS: Dict[str, str] = {
+    ALERT_TYPE_INTERNSHIP: "Internship",
+    ALERT_TYPE_ENTRY_LEVEL: "Entry-Level",
+    ALERT_TYPE_UNKNOWN: "Legacy / Unknown",
+}
 
 _CATEGORY_COLORS: Dict[str, str] = {
     "Software Development": "#2563eb",
@@ -85,6 +96,27 @@ class TrendReport:
     weekly_summaries: Dict[str, CategorySummary]
     monthly_summaries: Dict[str, CategorySummary]
     weekly_comparisons: Dict[str, WeeklyComparison]
+    html_report: str
+
+
+@dataclass(frozen=True)
+class WeeklyReport:
+    """Dedicated Monday-Sunday UTC weekly report with type, category, source, and job breakdowns."""
+
+    generated_at: datetime
+    history_start_at: Optional[datetime]
+    target_week: Optional[PeriodInfo]
+    total_observations: int
+    target_week_total: int
+    target_week_by_alert_type: Dict[str, int]
+    target_week_by_category: Dict[str, int]
+    target_week_by_source: Dict[str, int]
+    target_week_jobs: Tuple[JobObservation, ...]
+    weekly_periods: Tuple[PeriodInfo, ...]
+    weekly_series: Dict[str, Tuple[int, ...]]
+    weekly_totals: Tuple[int, ...]
+    weekly_by_alert_type: Dict[str, Tuple[int, ...]]
+    weekly_comparison: Optional[WeeklyComparison]
     html_report: str
 
 
@@ -755,3 +787,390 @@ def write_trend_report(html_content: str, output_path: str) -> str:
         return output_path
     except OSError as exc:
         raise TrendReportError(f"Unable to write trend report to {output_path}: {exc}") from exc
+
+
+def _render_empty_weekly_html(generated_at: datetime) -> str:
+    notes = _render_methodology_notes(None)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Weekly Job Posting Report</title>
+</head>
+<body style="margin:0;padding:24px;background:#f1f5f9;font-family:Arial,sans-serif;color:#1e293b;">
+<main style="max-width:960px;margin:0 auto;background:#ffffff;padding:28px;border-radius:12px;box-shadow:0 1px 4px rgba(0,0,0,0.08);">
+  <h1 style="margin:0 0 6px;font-size:24px;color:#0f172a;">Weekly Job Posting Report</h1>
+  <p style="margin:0 0 20px;color:#64748b;font-size:13px;">Generated: {generated_at.strftime('%Y-%m-%d %H:%M UTC')}</p>
+  <section style="padding:20px;background:#fffbeb;border:1px solid #fcd34d;border-radius:8px;">
+    <h2 style="margin:0 0 8px;font-size:18px;color:#92400e;">No Observation Data Available Yet</h2>
+    <p style="margin:0;line-height:1.6;color:#78350f;font-size:14px;">
+      No qualifying job postings have been recorded in observation history yet. Weekly summaries and logged job tables
+      will appear once relevant postings are first observed during scheduled scraper runs.
+    </p>
+  </section>
+  {notes}
+</main>
+</body>
+</html>"""
+
+
+def _render_weekly_counts_with_types_table(
+    periods: Tuple[PeriodInfo, ...],
+    series: Dict[str, Tuple[int, ...]],
+    by_alert_type: Dict[str, Tuple[int, ...]],
+    totals: Tuple[int, ...],
+) -> str:
+    headers = "".join(
+        f'<th style="padding:8px;border:1px solid #e5e7eb;background:#f9fafb;font-size:12px;">'
+        f"{html.escape(p.display_label)}</th>"
+        for p in periods
+    )
+    rows: List[str] = []
+    for category in ROLE_CATEGORIES:
+        cells = "".join(
+            f'<td style="padding:8px;border:1px solid #e5e7eb;text-align:right;">{c}</td>'
+            for c in series[category]
+        )
+        rows.append(
+            f'<tr><td style="padding:8px;border:1px solid #e5e7eb;font-weight:600;white-space:nowrap;">'
+            f"{html.escape(category)}</td>{cells}</tr>"
+        )
+
+    for alert_type in ALERT_TYPES_ORDER:
+        counts = by_alert_type[alert_type]
+        if alert_type == ALERT_TYPE_UNKNOWN and sum(counts) == 0:
+            continue
+        label = f"Type: {_ALERT_TYPE_LABELS[alert_type]}"
+        cells = "".join(
+            f'<td style="padding:8px;border:1px solid #e5e7eb;text-align:right;color:#334155;">{c}</td>'
+            for c in counts
+        )
+        rows.append(
+            f'<tr style="background:#f8fafc;"><td style="padding:8px;border:1px solid #e5e7eb;font-weight:600;white-space:nowrap;">'
+            f"{html.escape(label)}</td>{cells}</tr>"
+        )
+
+    total_cells = "".join(
+        f'<td style="padding:8px;border:1px solid #e5e7eb;text-align:right;font-weight:700;">{t}</td>'
+        for t in totals
+    )
+    rows.append(
+        f'<tr style="background:#f3f4f6;"><td style="padding:8px;border:1px solid #e5e7eb;font-weight:700;">'
+        f"{ALL_CATEGORIES_KEY}</td>{total_cells}</tr>"
+    )
+    return (
+        '<div style="overflow-x:auto;margin-top:12px;">'
+        '<table style="width:100%;border-collapse:collapse;font-size:13px;">'
+        f'<thead><tr><th style="padding:8px;border:1px solid #e5e7eb;background:#f9fafb;text-align:left;">Breakdown</th>{headers}</tr></thead>'
+        f"<tbody>{''.join(rows)}</tbody>"
+        "</table></div>"
+    )
+
+
+def _render_target_week_jobs_table(jobs: Tuple[JobObservation, ...]) -> str:
+    if not jobs:
+        return (
+            '<div style="padding:14px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;color:#475569;">'
+            "No new qualifying postings were observed during this week."
+            "</div>"
+        )
+
+    rows: List[str] = []
+    for idx, obs in enumerate(jobs, start=1):
+        safe_title = html.escape(obs.title)
+        if obs.url and obs.url.startswith(("https://", "http://")):
+            title_cell = (
+                f'<a href="{html.escape(obs.url)}" style="color:#1d4ed8;text-decoration:none;font-weight:600;">'
+                f"{safe_title}</a>"
+            )
+        else:
+            title_cell = f"<strong>{safe_title}</strong>"
+
+        type_label = _ALERT_TYPE_LABELS.get(obs.alert_type, "Legacy / Unknown")
+        basis_label = obs.match_basis if obs.match_basis else "legacy (not recorded)"
+        seen_label = obs.first_seen_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        rows.append(
+            "<tr>"
+            f'<td style="padding:8px;border:1px solid #e5e7eb;text-align:right;">{idx}</td>'
+            f'<td style="padding:8px;border:1px solid #e5e7eb;">{title_cell}</td>'
+            f'<td style="padding:8px;border:1px solid #e5e7eb;">{html.escape(obs.company)}</td>'
+            f'<td style="padding:8px;border:1px solid #e5e7eb;">{html.escape(obs.source)}</td>'
+            f'<td style="padding:8px;border:1px solid #e5e7eb;">{html.escape(type_label)}</td>'
+            f'<td style="padding:8px;border:1px solid #e5e7eb;">{html.escape(obs.role_category)}</td>'
+            f'<td style="padding:8px;border:1px solid #e5e7eb;font-size:12px;color:#475569;">{html.escape(basis_label)}</td>'
+            f'<td style="padding:8px;border:1px solid #e5e7eb;white-space:nowrap;font-size:12px;">{html.escape(seen_label)}</td>'
+            "</tr>"
+        )
+
+    return (
+        '<div style="overflow-x:auto;margin-top:10px;">'
+        '<table style="width:100%;border-collapse:collapse;font-size:13px;">'
+        "<thead><tr>"
+        '<th style="padding:8px;border:1px solid #e5e7eb;background:#f9fafb;text-align:right;">#</th>'
+        '<th style="padding:8px;border:1px solid #e5e7eb;background:#f9fafb;text-align:left;">Position</th>'
+        '<th style="padding:8px;border:1px solid #e5e7eb;background:#f9fafb;text-align:left;">Company</th>'
+        '<th style="padding:8px;border:1px solid #e5e7eb;background:#f9fafb;text-align:left;">Source</th>'
+        '<th style="padding:8px;border:1px solid #e5e7eb;background:#f9fafb;text-align:left;">Type</th>'
+        '<th style="padding:8px;border:1px solid #e5e7eb;background:#f9fafb;text-align:left;">Role Category</th>'
+        '<th style="padding:8px;border:1px solid #e5e7eb;background:#f9fafb;text-align:left;">Match Basis</th>'
+        '<th style="padding:8px;border:1px solid #e5e7eb;background:#f9fafb;text-align:left;">First Observed</th>'
+        "</tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody>"
+        "</table></div>"
+    )
+
+
+def _render_populated_weekly_html(
+    generated_at: datetime,
+    history_start_at: datetime,
+    target_week: PeriodInfo,
+    total_observations: int,
+    target_week_total: int,
+    target_week_by_alert_type: Dict[str, int],
+    target_week_by_category: Dict[str, int],
+    target_week_by_source: Dict[str, int],
+    target_week_jobs: Tuple[JobObservation, ...],
+    weekly_periods: Tuple[PeriodInfo, ...],
+    weekly_series: Dict[str, Tuple[int, ...]],
+    weekly_totals: Tuple[int, ...],
+    weekly_by_alert_type: Dict[str, Tuple[int, ...]],
+    weekly_comparison: WeeklyComparison,
+) -> str:
+    weekly_svg = _render_line_chart_svg(
+        "Weekly First-Observed Job Postings by Role Category (UTC)",
+        weekly_periods,
+        weekly_series,
+    )
+    legend = _render_legend_html()
+    notes = _render_methodology_notes(history_start_at)
+    comp_line = format_comparison_text(weekly_comparison)
+
+    intern_cnt = target_week_by_alert_type[ALERT_TYPE_INTERNSHIP]
+    entry_cnt = target_week_by_alert_type[ALERT_TYPE_ENTRY_LEVEL]
+    unknown_cnt = target_week_by_alert_type[ALERT_TYPE_UNKNOWN]
+    unknown_badge = (
+        f" | Legacy / Unknown: <strong>{unknown_cnt}</strong>" if unknown_cnt > 0 else ""
+    )
+
+    cat_rows = "".join(
+        f'<tr><td style="padding:6px 8px;border:1px solid #e5e7eb;">{html.escape(cat)}</td>'
+        f'<td style="padding:6px 8px;border:1px solid #e5e7eb;text-align:right;font-weight:600;">{target_week_by_category[cat]}</td></tr>'
+        for cat in ROLE_CATEGORIES
+    )
+    if target_week_by_source:
+        src_rows = "".join(
+            f'<tr><td style="padding:6px 8px;border:1px solid #e5e7eb;">{html.escape(src)}</td>'
+            f'<td style="padding:6px 8px;border:1px solid #e5e7eb;text-align:right;font-weight:600;">{cnt}</td></tr>'
+            for src, cnt in target_week_by_source.items()
+        )
+    else:
+        src_rows = (
+            '<tr><td colspan="2" style="padding:6px 8px;border:1px solid #e5e7eb;color:#64748b;">'
+            "No portals observed new qualifying postings this week.</td></tr>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Weekly Job Posting Report - {html.escape(target_week.display_label)}</title>
+</head>
+<body style="margin:0;padding:24px;background:#f1f5f9;font-family:Arial,sans-serif;color:#1e293b;">
+<main style="max-width:980px;margin:0 auto;background:#ffffff;padding:28px;border-radius:12px;box-shadow:0 1px 4px rgba(0,0,0,0.08);">
+  <h1 style="margin:0 0 6px;font-size:24px;color:#0f172a;">Weekly Job Posting Report</h1>
+  <p style="margin:0 0 18px;color:#475569;font-size:13px;">
+    Target Week (UTC): <strong>{html.escape(target_week.display_label)}</strong> |
+    Generated: {generated_at.strftime('%Y-%m-%d %H:%M UTC')} |
+    History starts: {history_start_at.strftime('%Y-%m-%d %H:%M UTC')} |
+    All-time unique observations: <strong>{total_observations}</strong>
+  </p>
+
+  <section style="margin-bottom:24px;padding:16px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;">
+    <h2 style="margin:0 0 8px;font-size:17px;color:#0f172a;">Week Summary: {html.escape(target_week.display_label)}</h2>
+    <p style="margin:0 0 8px;font-size:14px;">
+      Total Newly Observed Qualifying Jobs: <strong>{target_week_total}</strong>
+      (Internships: <strong>{intern_cnt}</strong> | Entry-Level: <strong>{entry_cnt}</strong>{unknown_badge})
+    </p>
+    <p style="margin:0;font-size:13px;color:#334155;">
+      <strong>Comparison:</strong> {html.escape(comp_line)}
+    </p>
+  </section>
+
+  <section style="margin-bottom:26px;display:flex;flex-wrap:wrap;gap:20px;">
+    <div style="flex:1 1 300px;">
+      <h2 style="margin:0 0 8px;font-size:16px;color:#0f172a;">By Role Category ({html.escape(target_week.display_label)})</h2>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <thead><tr>
+          <th style="padding:6px 8px;border:1px solid #e5e7eb;background:#f9fafb;text-align:left;">Category</th>
+          <th style="padding:6px 8px;border:1px solid #e5e7eb;background:#f9fafb;text-align:right;">Count</th>
+        </tr></thead>
+        <tbody>{cat_rows}</tbody>
+      </table>
+    </div>
+    <div style="flex:1 1 300px;">
+      <h2 style="margin:0 0 8px;font-size:16px;color:#0f172a;">By Source Portal ({html.escape(target_week.display_label)})</h2>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <thead><tr>
+          <th style="padding:6px 8px;border:1px solid #e5e7eb;background:#f9fafb;text-align:left;">Source Portal</th>
+          <th style="padding:6px 8px;border:1px solid #e5e7eb;background:#f9fafb;text-align:right;">Count</th>
+        </tr></thead>
+        <tbody>{src_rows}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section style="margin-bottom:28px;">
+    <h2 style="margin:0 0 10px;font-size:18px;color:#0f172a;">Logged Qualifying Jobs ({html.escape(target_week.display_label)})</h2>
+    {_render_target_week_jobs_table(target_week_jobs)}
+  </section>
+
+  <div style="margin-bottom:14px;">{legend}</div>
+
+  <section style="margin-bottom:28px;">
+    <h2 style="margin:0 0 10px;font-size:18px;color:#0f172a;">Multi-Week Trend Context (Monday–Sunday UTC)</h2>
+    {weekly_svg}
+    <p style="margin:6px 0 0;font-size:12px;color:#64748b;">* Current period is in progress and reflects partial observations so far.</p>
+    {_render_weekly_counts_with_types_table(weekly_periods, weekly_series, weekly_by_alert_type, weekly_totals)}
+  </section>
+
+  {notes}
+</main>
+</body>
+</html>"""
+
+
+def build_weekly_report(
+    observations: Sequence[JobObservation],
+    reference_time: Optional[datetime] = None,
+) -> WeeklyReport:
+    """Build a dedicated Monday-Sunday UTC weekly report focusing on the latest completed week."""
+    now_utc = _ensure_utc(reference_time)
+
+    unique_by_id: Dict[str, JobObservation] = {}
+    for obs in observations:
+        if obs.job_id not in unique_by_id:
+            unique_by_id[obs.job_id] = obs
+    unique_obs = list(unique_by_id.values())
+
+    if not unique_obs:
+        return WeeklyReport(
+            generated_at=now_utc,
+            history_start_at=None,
+            target_week=None,
+            total_observations=0,
+            target_week_total=0,
+            target_week_by_alert_type={t: 0 for t in ALERT_TYPES_ORDER},
+            target_week_by_category={cat: 0 for cat in ROLE_CATEGORIES},
+            target_week_by_source={},
+            target_week_jobs=(),
+            weekly_periods=(),
+            weekly_series={cat: () for cat in ROLE_CATEGORIES},
+            weekly_totals=(),
+            weekly_by_alert_type={t: () for t in ALERT_TYPES_ORDER},
+            weekly_comparison=None,
+            html_report=_render_empty_weekly_html(now_utc),
+        )
+
+    utc_timestamps = [obs.first_seen_at.astimezone(timezone.utc) for obs in unique_obs]
+    history_start_at = min(utc_timestamps)
+    latest_obs_at = max(utc_timestamps)
+
+    current_week_start = _week_start(now_utc.date())
+    weekly_periods = _build_weekly_periods(
+        history_start_at.date(), latest_obs_at.date(), current_week_start
+    )
+
+    completed_periods = [p for p in weekly_periods if not p.is_in_progress]
+    target_week = completed_periods[-1] if completed_periods else weekly_periods[-1]
+
+    weekly_counts: Dict[Tuple[str, str], int] = defaultdict(int)
+    weekly_type_counts: Dict[Tuple[str, str], int] = defaultdict(int)
+    target_jobs_list: List[JobObservation] = []
+    source_counter: Dict[str, int] = defaultdict(int)
+
+    for obs, obs_dt in zip(unique_obs, utc_timestamps):
+        wk_key = _week_start(obs_dt.date()).isoformat()
+        norm_type = (
+            obs.alert_type
+            if obs.alert_type in ALERT_TYPES_ORDER
+            else ALERT_TYPE_UNKNOWN
+        )
+        weekly_counts[(obs.role_category, wk_key)] += 1
+        weekly_type_counts[(norm_type, wk_key)] += 1
+        if wk_key == target_week.key:
+            target_jobs_list.append(obs)
+            source_counter[obs.source] += 1
+
+    target_jobs_list.sort(
+        key=lambda o: (
+            o.first_seen_at.astimezone(timezone.utc),
+            o.source.lower(),
+            o.title.lower(),
+        )
+    )
+
+    weekly_series: Dict[str, Tuple[int, ...]] = {
+        cat: tuple(weekly_counts[(cat, p.key)] for p in weekly_periods)
+        for cat in ROLE_CATEGORIES
+    }
+    weekly_by_alert_type: Dict[str, Tuple[int, ...]] = {
+        t: tuple(weekly_type_counts[(t, p.key)] for p in weekly_periods)
+        for t in ALERT_TYPES_ORDER
+    }
+    weekly_totals = tuple(
+        sum(weekly_series[cat][idx] for cat in ROLE_CATEGORIES)
+        for idx in range(len(weekly_periods))
+    )
+
+    target_idx = next(i for i, p in enumerate(weekly_periods) if p.key == target_week.key)
+    target_week_total = weekly_totals[target_idx]
+    target_week_by_alert_type = {
+        t: weekly_by_alert_type[t][target_idx] for t in ALERT_TYPES_ORDER
+    }
+    target_week_by_category = {
+        cat: weekly_series[cat][target_idx] for cat in ROLE_CATEGORIES
+    }
+    target_week_by_source = dict(
+        sorted(source_counter.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+    )
+
+    weekly_comparison = _compute_weekly_comparison(
+        ALL_CATEGORIES_KEY, weekly_periods, weekly_totals, current_week_start
+    )
+
+    html_report = _render_populated_weekly_html(
+        generated_at=now_utc,
+        history_start_at=history_start_at,
+        target_week=target_week,
+        total_observations=len(unique_obs),
+        target_week_total=target_week_total,
+        target_week_by_alert_type=target_week_by_alert_type,
+        target_week_by_category=target_week_by_category,
+        target_week_by_source=target_week_by_source,
+        target_week_jobs=tuple(target_jobs_list),
+        weekly_periods=weekly_periods,
+        weekly_series=weekly_series,
+        weekly_totals=weekly_totals,
+        weekly_by_alert_type=weekly_by_alert_type,
+        weekly_comparison=weekly_comparison,
+    )
+
+    return WeeklyReport(
+        generated_at=now_utc,
+        history_start_at=history_start_at,
+        target_week=target_week,
+        total_observations=len(unique_obs),
+        target_week_total=target_week_total,
+        target_week_by_alert_type=target_week_by_alert_type,
+        target_week_by_category=target_week_by_category,
+        target_week_by_source=target_week_by_source,
+        target_week_jobs=tuple(target_jobs_list),
+        weekly_periods=weekly_periods,
+        weekly_series=weekly_series,
+        weekly_totals=weekly_totals,
+        weekly_by_alert_type=weekly_by_alert_type,
+        weekly_comparison=weekly_comparison,
+        html_report=html_report,
+    )

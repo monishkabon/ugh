@@ -16,12 +16,14 @@ class Job:
     source: str
     job_id: str = field(default="")
     alert_type: str = field(default=ALERT_TYPE_INTERNSHIP)
+    match_basis: str = field(default="")
 
     def __post_init__(self):
         if not self.alert_type:
             self.alert_type = ALERT_TYPE_INTERNSHIP
         elif self.alert_type not in VALID_ALERT_TYPES:
             raise ValueError(f"Invalid alert_type: {self.alert_type!r}")
+        self.match_basis = str(self.match_basis or "").strip()
         if not self.job_id:
             self.job_id = self.compute_job_id(self.title, self.company, self.url)
 
@@ -40,4 +42,5 @@ class Job:
             "source": self.source,
             "job_id": self.job_id,
             "alert_type": self.alert_type,
+            "match_basis": self.match_basis,
         }

@@ -14,9 +14,11 @@ from config.settings import (
     TREND_REPORT_EMAIL,
 )
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
+from services.job_history import ALERT_TYPE_UNKNOWN
 from services.trend_report import (
     ALL_CATEGORIES_KEY,
     TrendReport,
+    WeeklyReport,
     format_comparison_text,
 )
 from utils.role_categories import ROLE_CATEGORIES
@@ -349,4 +351,145 @@ def send_trend_report_email(
         return False
     except Exception as e:
         logger.error(f"Trend digest email error: {e}")
+        return False
+
+
+def format_weekly_report_message(report: WeeklyReport) -> str:
+    """Format a concise HTML summary email body for the Monday weekly job report."""
+    generated_label = report.generated_at.strftime("%Y-%m-%d %H:%M UTC")
+
+    if report.total_observations == 0 or report.history_start_at is None or report.target_week is None:
+        return f"""
+        <div style="font-family:Arial,sans-serif;max-width:680px;margin:0 auto;padding:20px;background:#f8fafc;color:#1e293b;">
+            <div style="background:#0f172a;color:#ffffff;padding:20px;border-radius:10px 10px 0 0;">
+                <h1 style="margin:0;font-size:20px;">📊 Weekly Job Posting Report</h1>
+                <p style="margin:6px 0 0;font-size:13px;opacity:0.85;">Generated: {html.escape(generated_label)}</p>
+            </div>
+            <div style="background:#ffffff;padding:20px;border:1px solid #e2e8f0;border-radius:0 0 10px 10px;">
+                <div style="padding:14px;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;margin-bottom:14px;">
+                    <strong>No Observation Data Yet:</strong> No qualifying job postings have been recorded in observation history.
+                    Weekly summaries will appear once postings are observed.
+                </div>
+                <p style="font-size:13px;color:#475569;margin:0;">
+                    Dates represent first-observed UTC timestamps (not necessarily employer publish dates), and counts measure
+                    newly observed unique postings. See the attached <code>weekly-job-report.html</code> file for details.
+                </p>
+            </div>
+        </div>
+        """
+
+    history_start_label = report.history_start_at.strftime("%Y-%m-%d %H:%M UTC")
+    week_label = report.target_week.display_label
+    intern_cnt = report.target_week_by_alert_type.get(ALERT_TYPE_INTERNSHIP, 0)
+    entry_cnt = report.target_week_by_alert_type.get(ALERT_TYPE_ENTRY_LEVEL, 0)
+    unknown_cnt = report.target_week_by_alert_type.get(ALERT_TYPE_UNKNOWN, 0)
+    unknown_part = f" | Legacy/Unknown: <strong>{unknown_cnt}</strong>" if unknown_cnt > 0 else ""
+    comp_text = (
+        format_comparison_text(report.weekly_comparison)
+        if report.weekly_comparison is not None
+        else "Comparison not yet available"
+    )
+
+    cat_items = "".join(
+        f"<li><strong>{html.escape(cat)}:</strong> {report.target_week_by_category.get(cat, 0)}</li>"
+        for cat in ROLE_CATEGORIES
+    )
+    if report.target_week_by_source:
+        src_items = "".join(
+            f"<li><strong>{html.escape(src)}:</strong> {cnt}</li>"
+            for src, cnt in report.target_week_by_source.items()
+        )
+    else:
+        src_items = "<li>No new qualifying postings observed in target week.</li>"
+
+    return f"""
+    <div style="font-family:Arial,sans-serif;max-width:680px;margin:0 auto;padding:20px;background:#f8fafc;color:#1e293b;">
+        <div style="background:#0f172a;color:#ffffff;padding:20px;border-radius:10px 10px 0 0;">
+            <h1 style="margin:0;font-size:20px;">📊 Weekly Job Posting Report</h1>
+            <p style="margin:6px 0 0;font-size:13px;opacity:0.85;">
+                Week: {html.escape(week_label)} | Generated: {html.escape(generated_label)}
+            </p>
+        </div>
+        <div style="background:#ffffff;padding:20px;border:1px solid #e2e8f0;border-radius:0 0 10px 10px;">
+            <div style="padding:12px 14px;background:#f1f5f9;border-radius:6px;margin-bottom:14px;font-size:13px;line-height:1.6;">
+                <div><strong>Target Week (UTC):</strong> {html.escape(week_label)}</div>
+                <div><strong>Week Total:</strong> <strong>{report.target_week_total}</strong>
+                    (Internships: <strong>{intern_cnt}</strong> | Entry-Level: <strong>{entry_cnt}</strong>{unknown_part})
+                </div>
+                <div><strong>Comparison:</strong> {html.escape(comp_text)}</div>
+                <div><strong>All-Time Observed Since {html.escape(history_start_label)}:</strong> {report.total_observations}</div>
+            </div>
+            <h2 style="font-size:15px;margin:14px 0 6px;">By Role Category ({html.escape(week_label)})</h2>
+            <ul style="padding-left:18px;font-size:13px;line-height:1.5;margin:0 0 14px;">{cat_items}</ul>
+            <h2 style="font-size:15px;margin:14px 0 6px;">By Source Portal ({html.escape(week_label)})</h2>
+            <ul style="padding-left:18px;font-size:13px;line-height:1.5;margin:0 0 14px;">{src_items}</ul>
+            <p style="font-size:12px;color:#475569;margin:0;">
+                <strong>What this measures:</strong> Dates reflect first-observed UTC timestamps (not necessarily employer publish dates).
+                Counts measure newly observed unique qualifying postings rather than open-job inventory. Open the attached
+                <code>weekly-job-report.html</code> file for the full logged job list and multi-week chart.
+            </p>
+        </div>
+    </div>
+    """
+
+
+def send_weekly_report_email(
+    report: WeeklyReport,
+    recipient: Optional[str] = None,
+    subject: Optional[str] = None,
+    attachment_filename: str = "weekly-job-report.html",
+) -> bool:
+    """
+    Send the dedicated Monday weekly job report and HTML attachment ONLY to the personal recipient.
+    Never falls back to or reuses NOTIFY_EMAIL.
+    """
+    if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
+        logger.error(
+            "Weekly report failed: Gmail credentials not configured. "
+            "Set GMAIL_ADDRESS and GMAIL_APP_PASSWORD."
+        )
+        return False
+
+    configured_recipient = TREND_REPORT_EMAIL if recipient is None else recipient
+    personal_recipient = _validate_single_trend_recipient(configured_recipient)
+    if not personal_recipient:
+        logger.error(
+            "Weekly report aborted: TREND_REPORT_EMAIL must be set to one valid personal email address. "
+            "Refusing to fall back to NOTIFY_EMAIL."
+        )
+        return False
+
+    resolved_subject = subject or (
+        f"📊 Weekly Job Posting Report ({report.target_week.display_label})"
+        if report.target_week is not None
+        else "📊 Weekly Job Posting Report"
+    )
+
+    try:
+        msg = MIMEMultipart("mixed")
+        msg["From"] = GMAIL_ADDRESS
+        msg["To"] = personal_recipient
+        msg["Subject"] = resolved_subject
+
+        summary_html = format_weekly_report_message(report)
+        msg.attach(MIMEText(summary_html, "html", "utf-8"))
+
+        attachment = MIMEText(report.html_report, "html", "utf-8")
+        attachment.add_header("Content-Disposition", "attachment", filename=attachment_filename)
+        msg.attach(attachment)
+
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+            server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+            server.sendmail(GMAIL_ADDRESS, [personal_recipient], msg.as_string())
+
+        logger.info(f"✅ Weekly job report sent to personal recipient {personal_recipient}!")
+        return True
+
+    except smtplib.SMTPAuthenticationError:
+        logger.error(
+            "Weekly report failed: Gmail authentication failed. Check your GMAIL_APP_PASSWORD."
+        )
+        return False
+    except Exception as e:
+        logger.error(f"Weekly report email error: {e}")
         return False
