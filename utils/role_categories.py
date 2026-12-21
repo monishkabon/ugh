@@ -1,4 +1,4 @@
-"""Deterministic title-to-primary-role classification for trend reporting."""
+"""Deterministic title-to-primary-role classification for weekly and monthly reporting."""
 import re
 from typing import Tuple
 
@@ -25,12 +25,28 @@ VALID_ROLE_CATEGORIES = frozenset(ROLE_CATEGORIES)
 
 def _compile_pattern(terms: Tuple[str, ...]) -> re.Pattern:
     """Compile case-insensitive token-bounded regex from keyword terms."""
-    parts = [rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])" for term in terms]
+    parts = []
+    for term in terms:
+        escaped = re.escape(term)
+        if term == "it" or term.startswith("it "):
+            parts.append(rf"(?<!non-)(?<!non\s)(?<![a-z0-9]){escaped}(?![a-z0-9])")
+        elif term == "coding":
+            parts.append(rf"(?<!medical\s)(?<!clinical\s)(?<![a-z0-9]){escaped}(?![a-z0-9])")
+        elif term in ("system engineer", "systems engineer"):
+            parts.append(rf"(?<!embedded\s)(?<![a-z0-9]){escaped}(?![a-z0-9])")
+        else:
+            parts.append(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])")
     return re.compile("|".join(parts), re.IGNORECASE)
 
 
-# Precedence order documented in specs/002-job-posting-trends/data-model.md:
-# Cybersecurity > QA/Testing > Data/AI > Cloud/DevOps > IT Support > Software Development > Uncategorized
+_NON_TECH_CATEGORY_EXCLUSION_RE = re.compile(
+    r"(?<![a-z0-9])(?:non-it|non\s+it|medical\s+coding|clinical\s+coding|medical\s*/\s*clinical\s+coding|business\s+development)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+# Precedence order:
+# Cybersecurity > QA/Testing > Data/AI > Cloud/DevOps > IT Support (explicit) >
+# Software Development > IT Support (generic IT fallback) > Uncategorized
 _CATEGORY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     (
         ROLE_CYBERSECURITY,
@@ -67,6 +83,7 @@ _CATEGORY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
                 "security engineer",
                 "security architect",
                 "security intern",
+                "offensive security",
                 "devsecops",
                 "soc",
                 "ciso",
@@ -80,6 +97,7 @@ _CATEGORY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
             (
                 "quality assurance",
                 "quality engineer",
+                "quality engineering",
                 "quality analyst",
                 "software quality",
                 "software testing",
@@ -91,6 +109,7 @@ _CATEGORY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
                 "manual testing",
                 "automation engineer",
                 "qa engineer",
+                "qa engineering",
                 "qa analyst",
                 "qa intern",
                 "tester",
@@ -108,6 +127,7 @@ _CATEGORY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
                 "data science",
                 "data analyst",
                 "data analytics",
+                "analytics",
                 "data engineer",
                 "data engineering",
                 "data architect",
@@ -234,8 +254,14 @@ _CATEGORY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
                 "ux developer",
                 "ui/ux engineer",
                 "ui/ux engineering",
+                "ui/ux designer",
+                "ui/ux",
+                "ui / ux",
+                "ux/ui",
+                "ux / ui",
+                "ux designer",
+                "ui designer",
                 "developer",
-                "development intern",
                 "programmer",
                 "programming",
                 "coding",
@@ -260,6 +286,28 @@ _CATEGORY_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
                 "embedded",
                 "firmware",
                 "blockchain",
+                "power platform",
+                "robotics",
+                "trainee se",
+                "intern se",
+                "se",
+            )
+        ),
+    ),
+    (
+        ROLE_IT_SUPPORT,
+        _compile_pattern(
+            (
+                "information technology",
+                "managed services",
+                "implementation consultant",
+                "it associate",
+                "it specialist",
+                "it executive",
+                "it officer",
+                "it internship",
+                "hardware",
+                "it",
             )
         ),
     ),
@@ -273,6 +321,9 @@ def classify_role_category(title: str) -> str:
 
     normalized = title.strip()
     if not normalized:
+        return ROLE_UNCATEGORIZED
+
+    if _NON_TECH_CATEGORY_EXCLUSION_RE.search(normalized):
         return ROLE_UNCATEGORIZED
 
     for category, pattern in _CATEGORY_PATTERNS:
