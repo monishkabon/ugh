@@ -71,10 +71,14 @@ def setup_logging(
     backup_count: int = 5,
 ) -> str:
     """Configure root logging with console output and a rotating diagnostic log file."""
-    target_file = os.path.abspath(log_file or SCRAPER_LOG_FILE)
-    os.makedirs(os.path.dirname(target_file), exist_ok=True)
+    env_log_file = os.getenv("SCRAPER_LOG_FILE", "").strip()
+    if log_file and (not env_log_file or log_file != SCRAPER_LOG_FILE):
+        resolved_path = log_file
+    else:
+        resolved_path = env_log_file or log_file or SCRAPER_LOG_FILE
+    target_file = os.path.abspath(resolved_path)
 
-    resolved_level_name = (level or LOG_LEVEL or "INFO").upper()
+    resolved_level_name = (level or os.getenv("LOG_LEVEL", "").strip() or LOG_LEVEL or "INFO").upper()
     resolved_level = getattr(logging, resolved_level_name, logging.INFO)
 
     formatter = logging.Formatter(
@@ -105,16 +109,20 @@ def setup_logging(
         for h in root_logger.handlers
     )
     if not has_file:
-        file_handler = RotatingFileHandler(
-            target_file,
-            maxBytes=max_bytes,
-            backupCount=backup_count,
-            encoding="utf-8",
-        )
-        file_handler.setLevel(resolved_level)
-        file_handler.setFormatter(formatter)
-        file_handler.addFilter(redactor)
-        root_logger.addHandler(file_handler)
+        try:
+            os.makedirs(os.path.dirname(target_file), exist_ok=True)
+            file_handler = RotatingFileHandler(
+                target_file,
+                maxBytes=max_bytes,
+                backupCount=backup_count,
+                encoding="utf-8",
+            )
+            file_handler.setLevel(resolved_level)
+            file_handler.setFormatter(formatter)
+            file_handler.addFilter(redactor)
+            root_logger.addHandler(file_handler)
+        except OSError as exc:
+            root_logger.error(f"Failed to configure rotating log file at {target_file}: {exc}")
 
     return target_file
 
