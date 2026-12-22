@@ -4,7 +4,7 @@ import re
 import time
 import requests
 from bs4 import BeautifulSoup
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from scrapers.base import (
     STATUS_NETWORK_ERROR,
@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 class LinkedInScraper(BaseScraper):
     """
     Scrapes LinkedIn public job postings for Sri Lanka posted within the last 24 hours.
-    Uses consolidated boolean OR queries with polite pacing and bounded HTTP 429 backoff.
+    Uses 3 consolidated boolean queries, polite jittered pacing, 10-30s / Retry-After 429 backoff,
+    and immediate card-snippet fallback if detail requests are rate-limited.
     """
 
     SEARCH_API_URL = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
@@ -32,18 +33,14 @@ class LinkedInScraper(BaseScraper):
     # f_TPR=r86400 limits results to postings within the past 24 hours (86,400 seconds)
     TIME_POSTED_RANGE = "r86400"
 
-    # Consolidated boolean OR queries reduce 25 requests down to 7 to avoid HTTP 429 throttling
+    # Consolidated boolean queries reduce request volume from 7 to 3 searches (with f_TPR=r86400 pool)
     DEFAULT_ROLE_QUERIES = [
-        '"software intern" OR "trainee software" OR "full stack intern" OR "frontend intern" OR "backend intern"',
-        '"qa intern" OR "trainee qa" OR "ui ux intern" OR "it intern"',
-        '"data intern" OR "data science intern" OR "ml intern" OR "ai intern"',
-        '"devops intern" OR "cloud intern" OR "cyber security intern" OR "network intern"',
+        '("software" OR "full stack" OR "frontend" OR "backend" OR "qa" OR "quality" OR "ui ux" OR "it") AND ("intern" OR "trainee")',
+        '("data" OR "data science" OR "ml" OR "ai" OR "devops" OR "cloud" OR "cyber security" OR "network") AND ("intern" OR "trainee")',
     ]
 
     DEFAULT_EARLY_CAREER_QUERIES = [
-        '"junior software engineer" OR "associate software engineer" OR "graduate software engineer" OR "entry level software engineer"',
-        '"junior data analyst" OR "associate qa engineer" OR "junior devops engineer"',
-        '"junior cyber security" OR "junior it support" OR "graduate engineer"',
+        '("software engineer" OR "developer" OR "data analyst" OR "qa engineer" OR "devops" OR "cyber security" OR "it support") AND ("junior" OR "associate" OR "graduate" OR "entry level")',
     ]
 
     def __init__(
@@ -51,12 +48,16 @@ class LinkedInScraper(BaseScraper):
         location: str = DEFAULT_LOCATION,
         queries: Optional[List[str]] = None,
         max_retries: int = 2,
-        request_delay: float = 1.0,
+        request_delay: float = 4.0,
+        detail_delay: float = 2.5,
+        backoff_delays: Sequence[float] = (10.0, 20.0, 30.0),
     ):
         super().__init__("LinkedIn")
         self.location = location
         self.max_retries = max_retries
         self.request_delay = request_delay
+        self.detail_delay = detail_delay
+        self.backoff_delays = tuple(backoff_delays)
         self.queries = queries if queries is not None else [
             *self.DEFAULT_ROLE_QUERIES,
             *self.DEFAULT_EARLY_CAREER_QUERIES,
@@ -76,17 +77,27 @@ class LinkedInScraper(BaseScraper):
             "start": 0,
         }
         for attempt in range(self.max_retries + 1):
-            if attempt > 0:
-                backoff = self.request_delay * (2 ** attempt) + random.uniform(0.0, 0.3)
-                time.sleep(backoff)
             response = session.get(self.SEARCH_API_URL, params=params, timeout=15)
             self.last_diagnostic.http_status = response.status_code
             if response.status_code == 429:
                 if attempt < self.max_retries:
+                    resp_headers = getattr(response, "headers", None)
+                    retry_after = (
+                        resp_headers.get("Retry-After")
+                        if resp_headers is not None and hasattr(resp_headers, "get")
+                        else None
+                    )
+                    backoff = self.compute_backoff_delay(
+                        attempt + 1,
+                        base_delays=self.backoff_delays,
+                        jitter_range=(0.5, 2.0),
+                        retry_after=retry_after,
+                    )
                     self.logger.warning(
                         f"LinkedIn rate limit (HTTP 429) for query '{query}' "
-                        f"(attempt {attempt + 1}/{self.max_retries + 1}), backing off."
+                        f"(attempt {attempt + 1}/{self.max_retries + 1}), backing off {backoff:.1f}s."
                     )
+                    time.sleep(backoff)
                     continue
                 self.logger.warning(
                     f"LinkedIn rate limit reached (HTTP 429) for query '{query}'. Skipping query."
@@ -115,7 +126,7 @@ class LinkedInScraper(BaseScraper):
 
         for idx, query in enumerate(self.queries):
             if idx > 0 and self.request_delay > 0:
-                time.sleep(self.request_delay + random.uniform(0.0, 0.25))
+                time.sleep(self.request_delay + random.uniform(0.0, 1.5))
             try:
                 response = self._fetch_query(session, query)
                 if response is None:
@@ -124,7 +135,7 @@ class LinkedInScraper(BaseScraper):
                 if response.status_code == 429:
                     rate_limited_queries += 1
                     consecutive_429 += 1
-                    if consecutive_429 >= 3:
+                    if consecutive_429 >= 2:
                         self.logger.warning(
                             "LinkedIn sustained HTTP 429 throttling detected; stopping remaining queries."
                         )
@@ -169,7 +180,12 @@ class LinkedInScraper(BaseScraper):
                     seen_urls.add(clean_url)
 
                     if is_relevant_job(title):
-                        job = Job(
+                        job = self.build_classified_job(
+                            title=title,
+                            company=company,
+                            url=clean_url,
+                            source="LinkedIn",
+                        ) or Job(
                             title=title,
                             company=company,
                             url=clean_url,
@@ -199,17 +215,30 @@ class LinkedInScraper(BaseScraper):
                     self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
 
         pending_candidates.sort(key=lambda item: item[0])
+        detail_rate_limited = False
+        detail_http_calls = 0
+
         for _, title, company, clean_url, snippet_text, listing_html in pending_candidates:
             details = ""
-            if diag.detail_fetches_used < self.max_detail_fetches:
-                details = self.fetch_detail_text(
-                    self._build_detail_url(clean_url),
-                    headers=headers,
-                    listing_html=listing_html,
-                    session=session,
-                )
-            else:
-                diag.detail_fetches_skipped_cap += 1
+            if not detail_rate_limited:
+                if diag.detail_fetches_used < self.max_detail_fetches:
+                    if self.detail_delay > 0 and (detail_http_calls > 0 or any_success):
+                        time.sleep(self.detail_delay + random.uniform(0.0, 1.0))
+                    detail_http_calls += 1
+                    details = self.fetch_detail_text(
+                        self._build_detail_url(clean_url),
+                        headers=headers,
+                        listing_html=listing_html,
+                        session=session,
+                        max_429_retries=0,
+                    )
+                    if self._last_detail_http_status == 429:
+                        detail_rate_limited = True
+                        self.logger.warning(
+                            "LinkedIn detail endpoint returned HTTP 429; falling back immediately to card snippets."
+                        )
+                else:
+                    diag.detail_fetches_skipped_cap += 1
             if not details:
                 details = snippet_text
 
@@ -226,10 +255,13 @@ class LinkedInScraper(BaseScraper):
             else:
                 diag.record_skip(self.classify_skip_reason(title, details=details))
 
-        if rate_limited_queries > 0:
+        if rate_limited_queries > 0 or diag.detail_429_count > 0:
             self.set_diagnostic_status(
                 STATUS_RATE_LIMITED,
-                f"HTTP 429 on {rate_limited_queries}/{len(self.queries)} query(ies).",
+                (
+                    f"HTTP 429 on {rate_limited_queries}/{len(self.queries)} search query(ies), "
+                    f"{diag.detail_429_count} detail request(s)."
+                ),
                 http_status=429,
             )
         else:

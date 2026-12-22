@@ -13,7 +13,12 @@ from scrapers.base import (
     BaseScraper,
     PortalDiagnostic,
 )
-from utils.logging_config import RedactingFilter, format_portal_diagnostics, setup_logging
+from utils.logging_config import (
+    RedactingFilter,
+    cleanup_log_handlers,
+    format_portal_diagnostics,
+    setup_logging,
+)
 
 
 class _DummyScraper(BaseScraper):
@@ -38,7 +43,11 @@ class TestDiagnosticsAndLogging(unittest.TestCase):
         self.assertIn("matched=2 (intern=1, entry=1)", line)
         self.assertIn("details=4 capped=1", line)
         self.assertIn("non_role=2, senior=3", line)
+        self.assertNotIn("detail_429=", line)
         self.assertFalse(diag.is_degraded)
+
+        diag.record_detail_429(2)
+        self.assertIn("detail_429=2", diag.format_line())
 
     def test_finalize_diagnostic_distinguishes_empty_and_layout_mismatch(self):
         s_empty = _DummyScraper("EmptyPortal")
@@ -70,32 +79,53 @@ class TestDiagnosticsAndLogging(unittest.TestCase):
                 "NOTIFY_EMAIL": "sub1@example.com,sub2@example.com",
                 "TREND_REPORT_EMAIL": "owner@example.com",
             }
-            with patch.dict(os.environ, env_patch, clear=False):
-                resolved = setup_logging(log_file=log_path, level="INFO")
-                self.assertEqual(resolved, os.path.abspath(log_path))
+            resolved = None
+            try:
+                with patch.dict(os.environ, env_patch, clear=False):
+                    resolved = setup_logging(log_file=log_path, level="INFO")
+                    self.assertEqual(resolved, os.path.abspath(log_path))
 
-                test_logger = logging.getLogger("tests.diagnostics")
-                test_logger.info(
-                    "Attempt with super-secret-app-pass from sender@example.com to sub1@example.com and owner@example.com"
-                )
+                    test_logger = logging.getLogger("tests.diagnostics")
+                    test_logger.info(
+                        "Attempt with super-secret-app-pass from sender@example.com to sub1@example.com and owner@example.com"
+                    )
+                    for h in logging.getLogger().handlers:
+                        h.flush()
+
+                    with open(log_path, "r", encoding="utf-8") as fh:
+                        contents = fh.read()
+
+                    self.assertIn("[REDACTED]", contents)
+                    self.assertNotIn("super-secret-app-pass", contents)
+                    self.assertNotIn("sender@example.com", contents)
+                    self.assertNotIn("sub1@example.com", contents)
+                    self.assertNotIn("owner@example.com", contents)
+            finally:
+                cleanup_log_handlers(resolved)
+
+    def test_setup_logging_replaces_stale_file_handler_and_honors_env_override(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_a = os.path.join(tmpdir, "a.log")
+            log_b = os.path.join(tmpdir, "b.log")
+            try:
+                with patch.dict(os.environ, {"SCRAPER_LOG_FILE": log_a}, clear=False):
+                    resolved_a = setup_logging()
+                    self.assertEqual(resolved_a, os.path.abspath(log_a))
+
+                with patch.dict(os.environ, {"SCRAPER_LOG_FILE": log_b}, clear=False):
+                    resolved_b = setup_logging()
+                    self.assertEqual(resolved_b, os.path.abspath(log_b))
+
+                logging.getLogger("tests.isolation").warning("Isolated diagnostic line")
                 for h in logging.getLogger().handlers:
                     h.flush()
 
-                with open(log_path, "r", encoding="utf-8") as fh:
-                    contents = fh.read()
-
-                self.assertIn("[REDACTED]", contents)
-                self.assertNotIn("super-secret-app-pass", contents)
-                self.assertNotIn("sender@example.com", contents)
-                self.assertNotIn("sub1@example.com", contents)
-                self.assertNotIn("owner@example.com", contents)
-
-                # Clean up added test handler
-                root = logging.getLogger()
-                for h in list(root.handlers):
-                    if getattr(h, "baseFilename", None) == resolved:
-                        root.removeHandler(h)
-                        h.close()
+                with open(log_b, "r", encoding="utf-8") as fh:
+                    self.assertIn("Isolated diagnostic line", fh.read())
+                with open(log_a, "r", encoding="utf-8") as fh:
+                    self.assertNotIn("Isolated diagnostic line", fh.read())
+            finally:
+                cleanup_log_handlers()
 
     def test_redacting_filter_standalone(self):
         rf = RedactingFilter(extra_secrets=["tok-12345"])

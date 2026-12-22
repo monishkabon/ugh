@@ -1,6 +1,7 @@
+import random
 import time
 import requests
-from typing import List, Dict, Any, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from scrapers.base import (
     STATUS_NETWORK_ERROR,
@@ -16,9 +17,9 @@ from config.settings import DEFAULT_HEADERS
 
 
 class WorkdayScraper(BaseScraper):
-    """Scrapes Workday-based career portals (LSEG and Sysco LABS)."""
+    """Scrapes Workday-based career portals (LSEG and Sysco LABS) with per-tenant sessions and 429 resilience."""
 
-    # Consolidated queries keep request counts low to avoid HTTP 429 rate limiting.
+    # Consolidated queries keep request counts low and avoid redundant global unfiltered sweeps on LSEG.
     CONSOLIDATED_QUERIES = ["intern", "trainee", "graduate"]
 
     TENANTS = [
@@ -28,7 +29,7 @@ class WorkdayScraper(BaseScraper):
             "api_url": "https://lseg.wd3.myworkdayjobs.com/wday/cxs/lseg/Careers/jobs",
             "base_url": "https://lseg.wd3.myworkdayjobs.com/Careers",
             "applied_facets": {},
-            "queries": ["", *CONSOLIDATED_QUERIES],
+            "queries": list(CONSOLIDATED_QUERIES),
             "max_pages": 2,
         },
         {
@@ -44,10 +45,18 @@ class WorkdayScraper(BaseScraper):
         },
     ]
 
-    def __init__(self, max_retries: int = 2, request_delay: float = 0.5):
+    def __init__(
+        self,
+        max_retries: int = 3,
+        request_delay: float = 2.5,
+        detail_delay: float = 1.5,
+        backoff_delays: Sequence[float] = (5.0, 15.0, 30.0),
+    ):
         super().__init__("Workday (LSEG & Sysco LABS)")
         self.max_retries = max_retries
         self.request_delay = request_delay
+        self.detail_delay = detail_delay
+        self.backoff_delays = tuple(backoff_delays)
 
     @staticmethod
     def _extract_workday_detail(data: Any) -> str:
@@ -58,28 +67,83 @@ class WorkdayScraper(BaseScraper):
             return ""
         return extract_html_detail_text(info.get("jobDescription", ""))
 
-    def _post_with_retry(self, api_url: str, headers: dict, payload: dict) -> requests.Response:
+    def _warm_tenant_session(
+        self, company_name: str, base_url: str, headers: dict
+    ) -> Tuple[Optional[requests.Session], Optional[int], bool]:
+        """Initialize a reusable requests.Session and warm cookies against the tenant career page."""
+        session = requests.Session()
+        session.headers.update(headers)
+        try:
+            warm_resp = session.get(base_url, timeout=15)
+            warm_status = getattr(warm_resp, "status_code", 200)
+            if isinstance(warm_status, int) and (
+                (warm_status in (403, 429) and self.is_cloudflare_challenge(warm_resp))
+                or warm_status == 403
+            ):
+                self.last_diagnostic.http_status = warm_status
+                self.logger.warning(
+                    f"Workday warm-up for {company_name} hit HTTP {warm_status} "
+                    f"(Cloudflare/anti-bot challenge); skipping tenant."
+                )
+                return None, warm_status, True
+        except requests.RequestException as exc:
+            self.logger.warning(f"Workday session warm-up failed for {company_name}: {exc}")
+        return session, None, False
+
+    def _post_with_retry(
+        self,
+        session: requests.Session,
+        api_url: str,
+        headers: dict,
+        payload: dict,
+    ) -> requests.Response:
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
-            if attempt > 0:
-                time.sleep(self.request_delay * (2 ** attempt))
             try:
-                response = requests.post(api_url, headers=headers, json=payload, timeout=25)
+                response = session.post(api_url, headers=headers, json=payload, timeout=25)
                 if response.status_code == 429:
                     self.last_diagnostic.http_status = 429
-                    if attempt < self.max_retries:
-                        self.logger.warning(
-                            f"Workday HTTP 429 for {api_url} (attempt {attempt + 1}/{self.max_retries + 1}), backing off."
-                        )
-                        continue
-                    response.raise_for_status()
+                    if self.is_cloudflare_challenge(response) or attempt >= self.max_retries:
+                        response.raise_for_status()
+                    resp_headers = getattr(response, "headers", None)
+                    retry_after = (
+                        resp_headers.get("Retry-After")
+                        if resp_headers is not None and hasattr(resp_headers, "get")
+                        else None
+                    )
+                    wait_s = self.compute_backoff_delay(
+                        attempt + 1,
+                        base_delays=self.backoff_delays,
+                        jitter_range=(0.3, 1.5),
+                        retry_after=retry_after,
+                    )
+                    self.logger.warning(
+                        f"Workday HTTP 429 for {api_url} (attempt {attempt + 1}/{self.max_retries + 1}), "
+                        f"backing off {wait_s:.1f}s."
+                    )
+                    time.sleep(wait_s)
+                    continue
                 return response
             except requests.RequestException as exc:
                 last_exc = exc
                 resp = getattr(exc, "response", None)
-                if getattr(resp, "status_code", None) == 429 and attempt < self.max_retries:
+                if getattr(resp, "status_code", None) == 429 and not self.is_cloudflare_challenge(resp):
                     self.last_diagnostic.http_status = 429
-                    continue
+                    if attempt < self.max_retries:
+                        resp_headers = getattr(resp, "headers", None)
+                        retry_after = (
+                            resp_headers.get("Retry-After")
+                            if resp_headers is not None and hasattr(resp_headers, "get")
+                            else None
+                        )
+                        wait_s = self.compute_backoff_delay(
+                            attempt + 1,
+                            base_delays=self.backoff_delays,
+                            jitter_range=(0.3, 1.5),
+                            retry_after=retry_after,
+                        )
+                        time.sleep(wait_s)
+                        continue
                 raise
         if last_exc:
             raise last_exc
@@ -88,13 +152,15 @@ class WorkdayScraper(BaseScraper):
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_urls = set()
-        pending_candidates: List[Tuple[int, dict, str, str, str, str, str, str]] = []
+        pending_candidates: List[Tuple[int, dict, str, str, str, str, str, str, requests.Session]] = []
         diag = self.reset_diagnostic()
         any_success = False
         saw_rate_limit = False
+        rate_limited_companies: List[str] = []
 
         headers = {
             **DEFAULT_HEADERS,
+            "Accept": "application/json",
             "Content-Type": "application/json",
         }
 
@@ -109,12 +175,21 @@ class WorkdayScraper(BaseScraper):
             detail_api_base = api_url[:-5] if api_url.endswith("/jobs") else api_url
             tenant_rate_limited = False
 
+            tenant_headers = {**headers, "Referer": base_url}
+            session, warm_status, blocked = self._warm_tenant_session(
+                company_name, base_url, tenant_headers
+            )
+            if blocked or session is None:
+                saw_rate_limit = True
+                rate_limited_companies.append(f"{company_name} (HTTP {warm_status} challenge)")
+                continue
+
             for query in queries:
                 if tenant_rate_limited:
                     break
                 for page in range(max_pages):
                     if self.request_delay > 0 and (query != queries[0] or page > 0):
-                        time.sleep(self.request_delay)
+                        time.sleep(self.request_delay + random.uniform(0.0, 1.5))
                     try:
                         payload: Dict[str, Any] = {
                             "appliedFacets": applied_facets,
@@ -123,7 +198,7 @@ class WorkdayScraper(BaseScraper):
                             "searchText": query,
                         }
 
-                        response = self._post_with_retry(api_url, headers, payload)
+                        response = self._post_with_retry(session, api_url, tenant_headers, payload)
                         diag.http_status = response.status_code
                         response.raise_for_status()
                         any_success = True
@@ -157,7 +232,13 @@ class WorkdayScraper(BaseScraper):
                             )
 
                             if is_relevant_job(raw_title):
-                                job = Job(
+                                job = self.build_classified_job(
+                                    title=display_title,
+                                    company=company_name,
+                                    url=job_url,
+                                    source=source_name,
+                                    match_title=raw_title,
+                                ) or Job(
                                     title=display_title,
                                     company=company_name,
                                     url=job_url,
@@ -181,6 +262,7 @@ class WorkdayScraper(BaseScraper):
                                     job_url,
                                     source_name,
                                     f"{detail_api_base}{external_path}",
+                                    session,
                                 )
                             )
 
@@ -195,6 +277,13 @@ class WorkdayScraper(BaseScraper):
                             saw_rate_limit = True
                             tenant_rate_limited = True
                             diag.http_status = 429
+                            label = (
+                                f"{company_name} (Cloudflare challenge)"
+                                if self.is_cloudflare_challenge(resp)
+                                else company_name
+                            )
+                            if label not in rate_limited_companies:
+                                rate_limited_companies.append(label)
                             self.logger.warning(
                                 f"Workday rate limit reached (HTTP 429) for {company_name} (query '{query}')."
                             )
@@ -214,6 +303,9 @@ class WorkdayScraper(BaseScraper):
                         break
 
         pending_candidates.sort(key=lambda item: item[0])
+        rate_limited_detail_tenants: Set[str] = set()
+        detail_http_calls = 0
+
         for (
             _,
             posting,
@@ -223,15 +315,27 @@ class WorkdayScraper(BaseScraper):
             job_url,
             source_name,
             detail_url,
+            tenant_session,
         ) in pending_candidates:
             details = extract_dict_details(posting, ("description", "jobDescription"))
-            if not details:
+            if not details and company_name not in rate_limited_detail_tenants:
                 if diag.detail_fetches_used < self.max_detail_fetches:
+                    if self.detail_delay > 0 and (detail_http_calls > 0 or any_success):
+                        time.sleep(self.detail_delay + random.uniform(0.0, 1.0))
+                    detail_http_calls += 1
                     details = self.fetch_detail_text(
                         detail_url,
-                        headers=headers,
+                        headers={**headers, "Referer": job_url},
+                        session=tenant_session,
                         json_extractor=self._extract_workday_detail,
+                        max_429_retries=2,
+                        backoff_delays=(5.0, 15.0),
                     )
+                    if self._last_detail_http_status == 429:
+                        saw_rate_limit = True
+                        rate_limited_detail_tenants.add(company_name)
+                        if company_name not in rate_limited_companies:
+                            rate_limited_companies.append(f"{company_name} (detail 429)")
                 else:
                     diag.detail_fetches_skipped_cap += 1
 
@@ -252,13 +356,13 @@ class WorkdayScraper(BaseScraper):
         if saw_rate_limit and not any_success:
             self.set_diagnostic_status(
                 STATUS_RATE_LIMITED,
-                "Rate limited (HTTP 429) across queried Workday tenants.",
+                f"Rate limited (HTTP 429) across queried Workday tenants: {', '.join(rate_limited_companies) or 'all'}.",
                 http_status=429,
             )
         elif saw_rate_limit:
             self.set_diagnostic_status(
                 STATUS_RATE_LIMITED,
-                "Partial results collected; one or more Workday tenants returned HTTP 429.",
+                f"Partial results collected; HTTP 429 on {', '.join(rate_limited_companies)}.",
                 http_status=429,
             )
         else:

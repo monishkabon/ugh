@@ -1,7 +1,11 @@
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import logging
+import random
+import time
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from bs4 import BeautifulSoup
 import requests
@@ -50,6 +54,7 @@ class PortalDiagnostic:
     raw_count: int = 0
     detail_fetches_used: int = 0
     detail_fetches_skipped_cap: int = 0
+    detail_429_count: int = 0
     matched_internships: int = 0
     matched_entry_level: int = 0
     skip_reasons: Dict[str, int] = field(default_factory=dict)
@@ -59,6 +64,13 @@ class PortalDiagnostic:
         if not reason or count <= 0:
             return
         self.skip_reasons[reason] = self.skip_reasons.get(reason, 0) + count
+
+    def record_detail_429(self, count: int = 1) -> None:
+        if count <= 0:
+            return
+        self.detail_429_count += count
+        if self.http_status is None:
+            self.http_status = 429
 
     def record_match(self, alert_type: str) -> None:
         if alert_type == ALERT_TYPE_ENTRY_LEVEL:
@@ -79,12 +91,13 @@ class PortalDiagnostic:
         skips = ", ".join(
             f"{k}={v}" for k, v in sorted(self.skip_reasons.items()) if v > 0
         ) or "none"
+        detail_429_part = f" detail_429={self.detail_429_count}" if self.detail_429_count > 0 else ""
         msg_part = f" | note={self.message}" if self.message else ""
         return (
             f"[{self.status}] {self.portal_name}: {http_part} raw={self.raw_count} "
             f"matched={self.total_matched} (intern={self.matched_internships}, entry={self.matched_entry_level}) "
-            f"details={self.detail_fetches_used} capped={self.detail_fetches_skipped_cap} "
-            f"skipped=[{skips}]{msg_part}"
+            f"details={self.detail_fetches_used} capped={self.detail_fetches_skipped_cap}"
+            f"{detail_429_part} skipped=[{skips}]{msg_part}"
         )
 
 
@@ -162,6 +175,7 @@ class BaseScraper(ABC):
         )
         self.logger = logging.getLogger(f"scraper.{self.name}")
         self.last_diagnostic = PortalDiagnostic(portal_name=self.name)
+        self._last_detail_http_status: Optional[int] = None
 
     def reset_diagnostic(self) -> PortalDiagnostic:
         self.last_diagnostic = PortalDiagnostic(portal_name=self.name)
@@ -252,6 +266,57 @@ class BaseScraper(ABC):
             match_basis=match_basis,
         )
 
+    @staticmethod
+    def parse_retry_after(header_value: Any, max_wait: float = 120.0) -> Optional[float]:
+        """Parse a Retry-After header (seconds or HTTP-date) into bounded wait seconds."""
+        if not isinstance(header_value, str):
+            return None
+        raw = header_value.strip()
+        if not raw:
+            return None
+        try:
+            return max(0.0, min(max_wait, float(raw)))
+        except ValueError:
+            pass
+        try:
+            dt = parsedate_to_datetime(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            delta = (dt - datetime.now(timezone.utc)).total_seconds()
+            return max(0.0, min(max_wait, delta))
+        except Exception:
+            return None
+
+    @staticmethod
+    def compute_backoff_delay(
+        attempt: int,
+        base_delays: Sequence[float] = (5.0, 15.0, 30.0),
+        jitter_range: Tuple[float, float] = (0.2, 1.2),
+        retry_after: Any = None,
+        max_wait: float = 120.0,
+    ) -> float:
+        """Compute retry wait seconds honoring Retry-After when present or escalating base delays with jitter."""
+        jitter = (
+            random.uniform(jitter_range[0], jitter_range[1])
+            if jitter_range and jitter_range[1] > 0
+            else 0.0
+        )
+        retry_sec = BaseScraper.parse_retry_after(retry_after, max_wait=max_wait)
+        if retry_sec is not None:
+            return min(max_wait, max(0.0, retry_sec) + jitter)
+        idx = max(0, min(attempt - 1, len(base_delays) - 1)) if base_delays else 0
+        base = float(base_delays[idx]) if base_delays else 0.0
+        return min(max_wait, max(0.0, base) + jitter)
+
+    @staticmethod
+    def is_cloudflare_challenge(response: Any) -> bool:
+        """Return True when response headers indicate an active Cloudflare mitigation challenge."""
+        headers = getattr(response, "headers", None)
+        if headers is None or not hasattr(headers, "get"):
+            return False
+        cf_mitigated = headers.get("Cf-Mitigated")
+        return isinstance(cf_mitigated, str) and cf_mitigated.strip().lower() == "challenge"
+
     def fetch_detail_text(
         self,
         url: str,
@@ -260,30 +325,90 @@ class BaseScraper(ABC):
         timeout: int = 15,
         session: Optional[requests.Session] = None,
         json_extractor: Optional[Callable[[Any], str]] = None,
+        max_429_retries: int = 2,
+        backoff_delays: Sequence[float] = (5.0, 15.0),
+        on_429: Optional[Callable[[], None]] = None,
     ) -> str:
-        """Fetch and extract detail text for a single candidate posting without raising."""
+        """Fetch and extract detail text for a candidate posting with bounded 429 backoff."""
+        self._last_detail_http_status = None
         self.last_diagnostic.detail_fetches_used += 1
-        try:
-            req_headers = headers if headers is not None else DEFAULT_HEADERS
-            response = (
-                session.get(url, headers=req_headers, timeout=timeout)
-                if session is not None
-                else requests.get(url, headers=req_headers, timeout=timeout)
-            )
-            if getattr(response, "status_code", 200) >= 400:
-                self.logger.warning(
-                    f"{self.name} detail request returned HTTP {response.status_code} for {url}"
+        req_headers = headers if headers is not None else DEFAULT_HEADERS
+
+        for attempt in range(max_429_retries + 1):
+            try:
+                response = (
+                    session.get(url, headers=req_headers, timeout=timeout)
+                    if session is not None
+                    else requests.get(url, headers=req_headers, timeout=timeout)
                 )
+                raw_status = getattr(response, "status_code", 200)
+                status_code = raw_status if isinstance(raw_status, int) else 200
+                self._last_detail_http_status = status_code
+
+                if status_code == 429:
+                    self.last_diagnostic.record_detail_429()
+                    if on_429 is not None:
+                        on_429()
+                    if self.is_cloudflare_challenge(response) or attempt >= max_429_retries:
+                        self.logger.warning(
+                            f"{self.name} detail request returned HTTP 429 for {url}"
+                        )
+                        return ""
+                    resp_headers = getattr(response, "headers", None)
+                    retry_after = (
+                        resp_headers.get("Retry-After")
+                        if resp_headers is not None and hasattr(resp_headers, "get")
+                        else None
+                    )
+                    wait_s = self.compute_backoff_delay(
+                        attempt + 1,
+                        base_delays=backoff_delays,
+                        retry_after=retry_after,
+                    )
+                    self.logger.warning(
+                        f"{self.name} detail request returned HTTP 429 for {url} "
+                        f"(attempt {attempt + 1}/{max_429_retries + 1}), backing off {wait_s:.1f}s."
+                    )
+                    time.sleep(wait_s)
+                    continue
+
+                if status_code >= 400:
+                    self.logger.warning(
+                        f"{self.name} detail request returned HTTP {status_code} for {url}"
+                    )
+                    return ""
+
+                if json_extractor is not None:
+                    data = response.json()
+                    return clean_text(json_extractor(data) or "")
+                raw_text = getattr(response, "text", "")
+                if not isinstance(raw_text, str) or not raw_text.strip():
+                    return ""
+                if listing_html and raw_text == listing_html:
+                    return ""
+                return extract_html_detail_text(raw_text)
+            except Exception as exc:
+                resp = getattr(exc, "response", None)
+                exc_status = getattr(resp, "status_code", None)
+                if exc_status == 429:
+                    self._last_detail_http_status = 429
+                    self.last_diagnostic.record_detail_429()
+                    if on_429 is not None:
+                        on_429()
+                    if attempt < max_429_retries:
+                        resp_headers = getattr(resp, "headers", None)
+                        retry_after = (
+                            resp_headers.get("Retry-After")
+                            if resp_headers is not None and hasattr(resp_headers, "get")
+                            else None
+                        )
+                        wait_s = self.compute_backoff_delay(
+                            attempt + 1,
+                            base_delays=backoff_delays,
+                            retry_after=retry_after,
+                        )
+                        time.sleep(wait_s)
+                        continue
+                self.logger.warning(f"{self.name} detail fetch failed for {url}: {exc}")
                 return ""
-            if json_extractor is not None:
-                data = response.json()
-                return clean_text(json_extractor(data) or "")
-            raw_text = getattr(response, "text", "")
-            if not isinstance(raw_text, str) or not raw_text.strip():
-                return ""
-            if listing_html and raw_text == listing_html:
-                return ""
-            return extract_html_detail_text(raw_text)
-        except Exception as exc:
-            self.logger.warning(f"{self.name} detail fetch failed for {url}: {exc}")
-            return ""
+        return ""

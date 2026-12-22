@@ -24,7 +24,12 @@ from services.notifier import (
 )
 from services.storage import load_seen_jobs, save_seen_jobs
 from services.trend_report import TrendReportError, build_trend_report, build_weekly_report
-from utils.logging_config import format_portal_diagnostics, setup_logging
+from utils.logging_config import (
+    cleanup_log_handlers,
+    flush_logging_handlers,
+    format_portal_diagnostics,
+    setup_logging,
+)
 from scrapers import (
     TopJobsScraper,
     RoosterScraper,
@@ -73,6 +78,12 @@ def _should_clean_history(clean_history: Optional[bool]) -> bool:
     return os.getenv("CLEAN_JOB_HISTORY", "").strip().lower() in ("1", "true", "yes")
 
 
+def _should_dry_run(dry_run: Optional[bool]) -> bool:
+    if dry_run is not None:
+        return bool(dry_run)
+    return os.getenv("SCRAPER_DRY_RUN", "").strip().lower() in ("1", "true", "yes")
+
+
 def run_scraper(
     send_trend_report: Optional[bool] = None,
     history_file: Optional[str] = None,
@@ -80,13 +91,17 @@ def run_scraper(
     log_file: Optional[str] = None,
     clean_history: Optional[bool] = None,
     send_weekly_report: Optional[bool] = None,
+    dry_run: Optional[bool] = None,
 ) -> bool:
     """Main entry point — orchestrates concurrent scrapers, deduplicates, records history, and notifies."""
     active_log_file = setup_logging(log_file=log_file)
+    is_dry_run = _should_dry_run(dry_run)
     start_time = time.time()
     logger.info("=" * 60)
     logger.info("🚀 Starting Internship Job Scraper (Modular & Concurrent)")
     logger.info(f"📝 Diagnostic log file: {active_log_file}")
+    if is_dry_run:
+        logger.info("🧪 Dry-run mode enabled: outbound emails and state file updates will be skipped.")
     logger.info("=" * 60)
 
     seen_jobs = load_seen_jobs()
@@ -176,7 +191,23 @@ def run_scraper(
     logger.info(f"   Total matching jobs found: {len(all_found_jobs)}")
     logger.info(f"   New (unseen) jobs:        {len(new_jobs)}")
 
-    # 4. Notify if new jobs found
+    # 4. Notify if new jobs found (skipped in dry-run mode)
+    if is_dry_run:
+        if new_jobs:
+            logger.info("\n🧪 Dry-run mode: previewing new jobs (email skipped):")
+            for job in new_jobs:
+                logger.info(f"   🆕 {job.title} @ {job.source}")
+                logger.info(f"      {job.url}")
+        else:
+            logger.info("\n✅ Dry-run mode: no new internship or entry-level postings found.")
+
+        total_duration = time.time() - start_time
+        logger.info("=" * 60)
+        logger.info(f"🏁 Dry-run finished in {total_duration:.2f}s!")
+        logger.info("=" * 60)
+        flush_logging_handlers()
+        return True
+
     if new_jobs:
         logger.info("\n📧 Sending notification for new jobs...")
         for job in new_jobs:
@@ -271,6 +302,7 @@ def run_scraper(
     logger.info("=" * 60)
     logger.info(f"🏁 Finished in {total_duration:.2f}s!")
     logger.info("=" * 60)
+    flush_logging_handlers()
     return history_ok and trend_ok and weekly_ok
 
 
@@ -294,6 +326,12 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=None,
         help="Clean non-matching entries and re-classify existing job observation history in place.",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=None,
+        help="Run all scrapers and write diagnostic logs without sending emails or modifying state files.",
+    )
     return parser.parse_args(argv)
 
 
@@ -303,6 +341,7 @@ if __name__ == "__main__":
         send_trend_report=args.send_trend_report,
         clean_history=args.clean_history,
         send_weekly_report=args.send_weekly_report,
+        dry_run=args.dry_run,
     )
     if not ok:
         sys.exit(1)
