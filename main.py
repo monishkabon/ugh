@@ -54,6 +54,7 @@ from scrapers import (
     DialogScraper,
     AscenticScraper,
     HnbScraper,
+    VirtusaScraper,
 )
 
 # Logger configured in run_scraper() via utils.logging_config.setup_logging
@@ -132,6 +133,7 @@ def run_scraper(
         DialogScraper(),
         AscenticScraper(),
         HnbScraper(),
+        VirtusaScraper(),
     ]
 
     logger.info(f"⚡ Launching {len(http_scrapers)} HTTP/API scrapers in parallel...")

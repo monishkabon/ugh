@@ -10,6 +10,7 @@ from scrapers.base import (
     STATUS_LAYOUT_MISMATCH,
     STATUS_OK,
     STATUS_RATE_LIMITED,
+    STATUS_SKIPPED,
     BaseScraper,
     PortalDiagnostic,
 )
@@ -64,11 +65,15 @@ class TestDiagnosticsAndLogging(unittest.TestCase):
     def test_format_portal_diagnostics_flags_degraded_portals(self):
         diags = [
             PortalDiagnostic(portal_name="Healthy", status=STATUS_OK, raw_count=5),
+            PortalDiagnostic(portal_name="VirtusaSkipped", status=STATUS_SKIPPED, message="aggregator fallback"),
             PortalDiagnostic(portal_name="Virtusa", status=STATUS_BLOCKED, http_status=403),
             PortalDiagnostic(portal_name="LSEG", status=STATUS_RATE_LIMITED, http_status=429),
         ]
+        self.assertFalse(diags[1].is_degraded)
         lines = format_portal_diagnostics(diags)
+        self.assertTrue(any("[skipped] VirtusaSkipped" in l for l in lines))
         self.assertTrue(any("DEGRADED PORTALS (2): Virtusa (blocked), LSEG (rate_limited)" in l for l in lines))
+        self.assertFalse(any("VirtusaSkipped (skipped)" in l for l in lines))
 
     def test_setup_logging_creates_rotating_file_and_redacts_secrets(self):
         with tempfile.TemporaryDirectory() as tmpdir:

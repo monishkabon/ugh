@@ -46,6 +46,7 @@ class TestOrchestration(unittest.TestCase):
             scrapers.DialogScraper,
             scrapers.AscenticScraper,
             scrapers.HnbScraper,
+            scrapers.VirtusaScraper,
         ]
         patches = [patch.object(cls, "scrape", return_value=[]) for cls in scraper_classes]
         patches.append(

@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 STATUS_OK = "ok"
 STATUS_EMPTY_CONFIRMED = "empty_confirmed"
+STATUS_SKIPPED = "skipped"
 STATUS_RATE_LIMITED = "rate_limited"
 STATUS_BLOCKED = "blocked"
 STATUS_LAYOUT_MISMATCH = "layout_mismatch"

@@ -314,7 +314,10 @@ class TestEarlyCareerScrapers(unittest.TestCase):
             "Build software platforms.",
         ]
 
-        jobs = PlaywrightScraper().scrape()
+        scraper = PlaywrightScraper(
+            target_sites=[{"name": "ExamplePortal", "url": "https://example.com/careers"}]
+        )
+        jobs = scraper.scrape()
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0].title, "Graduate Software Engineer")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
@@ -484,11 +487,57 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         page.query_selector_all.return_value = []
         page.inner_text.return_value = "Access Denied"
 
-        scraper = PlaywrightScraper()
+        scraper = PlaywrightScraper(
+            target_sites=[{"name": "ExamplePortal", "url": "https://example.com/careers"}]
+        )
         jobs = scraper.scrape()
         self.assertEqual(jobs, [])
         self.assertEqual(scraper.last_diagnostic.status, "blocked")
         self.assertEqual(scraper.last_diagnostic.http_status, 403)
+
+    @patch("playwright.sync_api.sync_playwright")
+    def test_playwright_default_empty_target_sites_skips_launch(self, mock_sync_pw):
+        scraper = PlaywrightScraper()
+        self.assertEqual(scraper.target_sites, [])
+        jobs = scraper.scrape()
+
+        self.assertEqual(jobs, [])
+        mock_sync_pw.assert_not_called()
+        self.assertEqual(scraper.last_diagnostic.status, "empty_confirmed")
+        self.assertFalse(scraper.last_diagnostic.is_degraded)
+
+    @patch("playwright.sync_api.sync_playwright")
+    def test_playwright_native_ua_and_preserves_css_fonts_images(self, mock_sync_pw):
+        from config.settings import DEFAULT_HEADERS
+
+        self.assertNotIn("Chrome/120.0.0.0", DEFAULT_HEADERS["User-Agent"])
+
+        pw_cm = MagicMock()
+        mock_sync_pw.return_value = pw_cm
+        pw = pw_cm.__enter__.return_value
+        browser = pw.chromium.launch.return_value
+        context = browser.new_context.return_value
+        page = context.new_page.return_value
+        page.goto.return_value = MagicMock(status=200, headers={})
+        page.query_selector_all.return_value = []
+        page.inner_text.return_value = ""
+
+        scraper = PlaywrightScraper(
+            target_sites=[{"name": "TestPortal", "url": "https://example.com/careers"}]
+        )
+        scraper.scrape()
+
+        # Must not spoof a hardcoded User-Agent in new_context
+        ctx_kwargs = browser.new_context.call_args.kwargs
+        self.assertNotIn("user_agent", ctx_kwargs)
+
+        # CSS, font, and image assets are preserved; media/trackers are blocked
+        self.assertFalse(PlaywrightScraper._should_block_resource("https://example.com/app.css"))
+        self.assertFalse(PlaywrightScraper._should_block_resource("https://example.com/font.woff2"))
+        self.assertFalse(PlaywrightScraper._should_block_resource("https://example.com/font.ttf"))
+        self.assertFalse(PlaywrightScraper._should_block_resource("https://example.com/logo.png"))
+        self.assertTrue(PlaywrightScraper._should_block_resource("https://example.com/intro.mp4"))
+        self.assertTrue(PlaywrightScraper._should_block_resource("https://www.google-analytics.com/g/collect"))
 
 
 if __name__ == "__main__":
