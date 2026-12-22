@@ -115,8 +115,9 @@ class TestLinkedInScraper(unittest.TestCase):
         self.assertEqual(params.get("location"), "Sri Lanka")
         self.assertEqual(params.get("f_TPR"), "r86400")  # past 24 hours
 
+    @patch("scrapers.linkedin.time.sleep")
     @patch("scrapers.linkedin.requests.Session")
-    def test_handles_rate_limit_429_gracefully(self, mock_session_cls):
+    def test_handles_rate_limit_429_gracefully(self, mock_session_cls, _mock_sleep):
         mock_session = MagicMock()
         mock_session_cls.return_value = mock_session
 
@@ -148,8 +149,9 @@ class TestLinkedInScraper(unittest.TestCase):
 
         self.assertEqual(jobs, [])
 
+    @patch("scrapers.linkedin.time.sleep")
     @patch("scrapers.linkedin.requests.Session")
-    def test_scrape_early_career_filtering_and_detail_inspection(self, mock_session_cls):
+    def test_scrape_early_career_filtering_and_detail_inspection(self, mock_session_cls, _mock_sleep):
         search_html = """
         <ul class="jobs-search__results-list">
             <li>
@@ -225,8 +227,11 @@ class TestLinkedInScraper(unittest.TestCase):
         self.assertEqual(jobs[0].url, "https://lk.linkedin.com/jobs/view/junior-software-engineer-101")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
+    @patch("scrapers.linkedin.time.sleep")
     @patch("scrapers.linkedin.requests.Session")
-    def test_default_queries_include_early_career_and_detail_error_isolated(self, mock_session_cls):
+    def test_default_queries_include_early_career_and_detail_error_isolated(
+        self, mock_session_cls, _mock_sleep
+    ):
         default_scraper = LinkedInScraper()
         self.assertTrue(any("intern" in q for q in default_scraper.queries))
         self.assertTrue(
@@ -270,13 +275,13 @@ class TestLinkedInScraper(unittest.TestCase):
     @patch("scrapers.linkedin.requests.Session")
     def test_consolidated_queries_and_429_backoff_retry(self, mock_session_cls, mock_sleep):
         default_scraper = LinkedInScraper()
-        # Consolidated boolean OR queries drastically reduce request volume vs 25 single terms
-        self.assertLessEqual(len(default_scraper.queries), 10)
+        # Consolidated boolean queries cut volume to <= 3 searches
+        self.assertLessEqual(len(default_scraper.queries), 3)
         self.assertTrue(any(" OR " in q for q in default_scraper.queries))
 
         mock_session = MagicMock()
         mock_session_cls.return_value = mock_session
-        resp_429 = MagicMock(status_code=429)
+        resp_429 = MagicMock(status_code=429, headers={"Retry-After": "15"})
         resp_ok = MagicMock(status_code=200, text=SAMPLE_HTML_RESPONSE)
         # First attempt returns 429, retry succeeds with 200
         mock_session.get.side_effect = [resp_429, resp_ok]
@@ -286,19 +291,73 @@ class TestLinkedInScraper(unittest.TestCase):
         self.assertGreater(len(jobs), 0)
         self.assertEqual(scraper.last_diagnostic.status, "ok")
         mock_sleep.assert_called()
+        wait_s = mock_sleep.call_args[0][0]
+        self.assertGreaterEqual(wait_s, 15.0)
+        self.assertLessEqual(wait_s, 17.5)
 
     @patch("scrapers.linkedin.time.sleep")
     @patch("scrapers.linkedin.requests.Session")
-    def test_persistent_429_marks_rate_limited_diagnostic(self, mock_session_cls, _mock_sleep):
+    def test_persistent_429_marks_rate_limited_diagnostic(self, mock_session_cls, mock_sleep):
         mock_session = MagicMock()
         mock_session_cls.return_value = mock_session
-        mock_session.get.return_value = MagicMock(status_code=429)
+        mock_session.get.return_value = MagicMock(status_code=429, headers={})
 
         scraper = LinkedInScraper(location="Sri Lanka", queries=["software intern"], max_retries=1)
         jobs = scraper.scrape()
         self.assertEqual(jobs, [])
         self.assertEqual(scraper.last_diagnostic.status, "rate_limited")
         self.assertEqual(scraper.last_diagnostic.http_status, 429)
+        wait_s = mock_sleep.call_args[0][0]
+        self.assertGreaterEqual(wait_s, 10.0)
+
+    @patch("scrapers.linkedin.time.sleep")
+    @patch("scrapers.linkedin.requests.Session")
+    def test_detail_429_falls_back_immediately_to_snippets_and_tracks_diagnostics(
+        self, mock_session_cls, mock_sleep
+    ):
+        search_html = """
+        <ul class="jobs-search__results-list">
+            <li>
+                <div class="base-card">
+                    <a class="base-card__full-link" href="https://lk.linkedin.com/jobs/view/junior-software-engineer-301">
+                        Junior Software Engineer
+                    </a>
+                    <h3>Junior Software Engineer</h3>
+                    <h4>Alpha Tech</h4>
+                    <div class="job-search-card__snippet">Entry-level role with 0-1 years of experience.</div>
+                </div>
+            </li>
+            <li>
+                <div class="base-card">
+                    <a class="base-card__full-link" href="https://lk.linkedin.com/jobs/view/associate-qa-engineer-302">
+                        Associate QA Engineer
+                    </a>
+                    <h3>Associate QA Engineer</h3>
+                    <h4>Beta QA</h4>
+                    <div class="job-search-card__snippet">Fresh graduates with 0-2 years experience welcome.</div>
+                </div>
+            </li>
+        </ul>
+        """
+        search_resp = MagicMock(status_code=200, text=search_html, headers={})
+        detail_429 = MagicMock(status_code=429, headers={})
+
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        mock_session.get.side_effect = [search_resp, detail_429]
+
+        scraper = LinkedInScraper(location="Sri Lanka", queries=["junior software"])
+        jobs = scraper.scrape()
+
+        # 1 search + ONLY 1 detail request; 2nd candidate immediately uses snippet without calling detail API
+        self.assertEqual(mock_session.get.call_count, 2)
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0].title, "Junior Software Engineer")
+        self.assertEqual(jobs[1].title, "Associate QA Engineer")
+        self.assertEqual(scraper.last_diagnostic.detail_429_count, 1)
+        self.assertEqual(scraper.last_diagnostic.status, "rate_limited")
+        self.assertIn("detail_429=1", scraper.last_diagnostic.format_line())
+        self.assertTrue(any(c.args[0] >= 2.5 for c in mock_sleep.call_args_list))
 
 
 if __name__ == "__main__":

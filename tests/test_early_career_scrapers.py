@@ -56,10 +56,13 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertEqual(jobs[0].title, "Junior Software Engineer")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
-    @patch("requests.post")
-    def test_workday_early_career_with_detail_lookup(self, mock_post, mock_get):
-        search_resp = MagicMock(status_code=200)
+    @patch("time.sleep")
+    @patch("scrapers.workday.requests.Session")
+    def test_workday_early_career_with_detail_lookup(
+        self, mock_session_cls, _mock_sleep
+    ):
+        warm_resp = MagicMock(status_code=200, headers={})
+        search_resp = MagicMock(status_code=200, headers={})
         search_resp.json.return_value = {
             "jobPostings": [
                 {
@@ -74,24 +77,38 @@ class TestEarlyCareerScrapers(unittest.TestCase):
                 },
             ]
         }
-        empty_resp = MagicMock(status_code=200)
+        empty_resp = MagicMock(status_code=200, headers={})
         empty_resp.json.return_value = {"jobPostings": []}
-        mock_post.side_effect = [search_resp] + [empty_resp] * 20
 
-        detail_ok = MagicMock(status_code=200)
+        detail_ok = MagicMock(status_code=200, headers={})
         detail_ok.json.return_value = {
             "jobPostingInfo": {"jobDescription": "<p>Fresh graduate with 0-2 years experience.</p>"}
         }
-        detail_reject = MagicMock(status_code=200)
+        detail_reject = MagicMock(status_code=200, headers={})
         detail_reject.json.return_value = {
             "jobPostingInfo": {"jobDescription": "<p>Minimum 4 years experience required.</p>"}
         }
-        mock_get.side_effect = [detail_ok, detail_reject]
 
-        jobs = WorkdayScraper().scrape()
+        lseg_session = MagicMock()
+        lseg_session.get.side_effect = [warm_resp, detail_ok, detail_reject]
+        lseg_session.post.side_effect = [search_resp, empty_resp, empty_resp]
+
+        sysco_session = MagicMock()
+        sysco_session.get.return_value = warm_resp
+        sysco_session.post.return_value = empty_resp
+
+        mock_session_cls.side_effect = [lseg_session, sysco_session]
+
+        scraper = WorkdayScraper()
+        # LSEG drops redundant "" query and keeps CONSOLIDATED_QUERIES
+        self.assertEqual(scraper.TENANTS[0]["queries"], ["intern", "trainee", "graduate"])
+
+        jobs = scraper.scrape()
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0].title, "Associate Software Engineer (Colombo)")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
+        self.assertEqual(lseg_session.get.call_count, 3)  # 1 warm-up + 2 detail fetches
+        self.assertEqual(sysco_session.get.call_count, 1)  # 1 warm-up
 
     @patch("requests.get")
     def test_codegen_early_career_filtering(self, mock_get):
@@ -365,17 +382,82 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertIn("0-2 years of Python experience", cleaned)
 
     @patch("scrapers.workday.time.sleep")
-    @patch("requests.post")
-    def test_workday_429_retry_and_rate_limited_status(self, mock_post, _mock_sleep):
-        resp_429 = MagicMock(status_code=429)
+    @patch("scrapers.workday.requests.Session")
+    def test_workday_429_retry_and_rate_limited_status(self, mock_session_cls, mock_sleep):
+        warm_resp = MagicMock(status_code=200, headers={})
+        resp_429 = MagicMock(status_code=429, headers={"Retry-After": "12"})
         resp_429.raise_for_status.side_effect = requests.HTTPError("429 Too Many Requests", response=resp_429)
-        mock_post.return_value = resp_429
 
-        scraper = WorkdayScraper()
+        mock_session = MagicMock()
+        mock_session.get.return_value = warm_resp
+        mock_session.post.return_value = resp_429
+        mock_session_cls.return_value = mock_session
+
+        scraper = WorkdayScraper(max_retries=2)
         jobs = scraper.scrape()
         self.assertEqual(jobs, [])
         self.assertEqual(scraper.last_diagnostic.status, "rate_limited")
         self.assertEqual(scraper.last_diagnostic.http_status, 429)
+        # Retry-After=12 (+ small jitter) honored on 429 backoff
+        sleep_calls = [call.args[0] for call in mock_sleep.call_args_list]
+        self.assertTrue(any(12.0 <= wait <= 14.0 for wait in sleep_calls))
+
+    @patch("time.sleep")
+    @patch("scrapers.workday.requests.Session")
+    def test_workday_cloudflare_challenge_skips_lseg_and_collects_sysco_with_detail_throttle(
+        self, mock_session_cls, mock_sleep
+    ):
+        cf_warm_resp = MagicMock(status_code=429, headers={"Cf-Mitigated": "challenge"})
+        sysco_warm_resp = MagicMock(status_code=200, headers={})
+
+        sysco_search_resp = MagicMock(status_code=200, headers={})
+        sysco_search_resp.json.return_value = {
+            "total": 2,
+            "jobPostings": [
+                {
+                    "title": "Associate Software Engineer",
+                    "externalPath": "/job/Colombo/Assoc-SE_1",
+                    "bulletFields": ["Colombo"],
+                },
+                {
+                    "title": "Junior QA Engineer",
+                    "externalPath": "/job/Colombo/Jr-QA_2",
+                    "bulletFields": ["Colombo"],
+                },
+            ],
+        }
+        detail_429 = MagicMock(status_code=429, headers={"Retry-After": "6"})
+        detail_ok = MagicMock(status_code=200, headers={})
+        detail_ok.json.return_value = {
+            "jobPostingInfo": {"jobDescription": "<p>0-2 years experience required.</p>"}
+        }
+        detail_reject = MagicMock(status_code=200, headers={})
+        detail_reject.json.return_value = {
+            "jobPostingInfo": {"jobDescription": "<p>Requires 4+ years experience.</p>"}
+        }
+
+        lseg_session = MagicMock()
+        lseg_session.get.return_value = cf_warm_resp
+
+        sysco_session = MagicMock()
+        sysco_session.get.side_effect = [sysco_warm_resp, detail_429, detail_ok, detail_reject]
+        sysco_session.post.return_value = sysco_search_resp
+
+        mock_session_cls.side_effect = [lseg_session, sysco_session]
+
+        scraper = WorkdayScraper()
+        jobs = scraper.scrape()
+
+        # LSEG Cloudflare challenge fast-skipped without POSTs; Sysco proceeded cleanly
+        lseg_session.post.assert_not_called()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].title, "Associate Software Engineer (Colombo)")
+        self.assertEqual(scraper.last_diagnostic.status, "rate_limited")
+        self.assertEqual(scraper.last_diagnostic.detail_429_count, 1)
+        # BaseScraper retried detail 429 honoring Retry-After=6 and Workday slept between detail calls
+        sleep_calls = [c.args[0] for c in mock_sleep.call_args_list]
+        self.assertTrue(any(6.0 <= s <= 7.5 for s in sleep_calls))
+        self.assertTrue(any(1.5 <= s <= 2.5 for s in sleep_calls))
 
     @patch("requests.get")
     def test_codegen_empty_confirmed_and_layout_mismatch(self, mock_get):

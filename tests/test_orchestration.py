@@ -422,6 +422,64 @@ class TestOrchestration(unittest.TestCase):
             for p in patches:
                 p.stop()
 
+    @patch("main.send_weekly_report_email")
+    @patch("main.send_trend_report_email")
+    @patch("main.send_email_notification")
+    @patch("main.save_seen_jobs")
+    @patch("main.load_seen_jobs", return_value=set())
+    @patch("main.PlaywrightScraper")
+    def test_dry_run_updates_log_without_sending_email_or_saving_state(
+        self,
+        mock_playwright_cls,
+        _mock_load_seen,
+        mock_save_seen,
+        mock_send_alert,
+        mock_send_trend,
+        mock_send_weekly,
+    ):
+        mock_playwright = MagicMock()
+        mock_playwright.name = "PlaywrightBrowser"
+        mock_playwright.scrape.return_value = []
+        mock_playwright_cls.return_value = mock_playwright
+
+        mas_job = Job(
+            title="Software Engineering Intern",
+            company="MAS Holdings",
+            url="https://example.com/sw-intern-dry",
+            source="MAS Holdings",
+        )
+        patches = self._start_scraper_patches([mas_job])
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                history_path = os.path.join(tmpdir, "job_history.jsonl")
+                log_path = os.path.join(tmpdir, "logs", "scraper.log")
+                try:
+                    ok = run_scraper(
+                        history_file=history_path,
+                        log_file=log_path,
+                        dry_run=True,
+                        send_weekly_report=True,
+                        send_trend_report=True,
+                    )
+                    self.assertTrue(ok)
+                    mock_send_alert.assert_not_called()
+                    mock_send_trend.assert_not_called()
+                    mock_send_weekly.assert_not_called()
+                    mock_save_seen.assert_not_called()
+                    self.assertFalse(os.path.exists(history_path))
+
+                    with open(log_path, "r", encoding="utf-8") as fh:
+                        log_text = fh.read()
+                    self.assertIn("Dry-run mode enabled", log_text)
+                    self.assertIn("Per-portal diagnostic summary:", log_text)
+                    self.assertIn("Software Engineering Intern", log_text)
+                    self.assertIn("Dry-run finished in", log_text)
+                finally:
+                    _cleanup_log_handler(log_path)
+        finally:
+            for p in patches:
+                p.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

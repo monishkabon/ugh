@@ -64,6 +64,36 @@ class RedactingFilter(logging.Filter):
         return True
 
 
+def cleanup_log_handlers(log_file: Optional[str] = None) -> None:
+    """Remove and close RotatingFileHandler instances on the root logger."""
+    root_logger = logging.getLogger()
+    target = os.path.abspath(log_file) if log_file else None
+    for handler in list(root_logger.handlers):
+        if not isinstance(handler, RotatingFileHandler):
+            continue
+        handler_path = os.path.abspath(getattr(handler, "baseFilename", ""))
+        if target is None or handler_path == target:
+            root_logger.removeHandler(handler)
+            try:
+                handler.flush()
+            except Exception:
+                pass
+            try:
+                handler.close()
+            except Exception:
+                pass
+
+
+def flush_logging_handlers() -> None:
+    """Flush all handlers currently attached to the root logger."""
+    root_logger = logging.getLogger()
+    for handler in list(root_logger.handlers):
+        try:
+            handler.flush()
+        except Exception:
+            pass
+
+
 def setup_logging(
     log_file: Optional[str] = None,
     level: Optional[str] = None,
@@ -101,6 +131,18 @@ def setup_logging(
         console_handler.setFormatter(formatter)
         console_handler.addFilter(redactor)
         root_logger.addHandler(console_handler)
+
+    # Close stale RotatingFileHandlers targeting other paths before attaching target_file.
+    for handler in list(root_logger.handlers):
+        if (
+            isinstance(handler, RotatingFileHandler)
+            and os.path.abspath(getattr(handler, "baseFilename", "")) != target_file
+        ):
+            root_logger.removeHandler(handler)
+            try:
+                handler.close()
+            except Exception:
+                pass
 
     # Ensure a rotating file handler exists for target_file without duplicating.
     has_file = any(
