@@ -1,5 +1,5 @@
 import urllib.parse
-from typing import List
+from typing import Dict, List, Optional
 
 from scrapers.base import (
     STATUS_BLOCKED,
@@ -14,23 +14,45 @@ from utils.matcher import is_relevant_job
 
 class PlaywrightScraper(BaseScraper):
     """
-    Optimized Playwright scraper for JavaScript-rendered sites.
-    Blocks media and trackers to minimize CPU/bandwidth and loads with domcontentloaded.
+    Playwright scraper for JavaScript-rendered sites.
+    Idles cleanly without launching Chromium when no target sites are configured,
+    uses Chromium's native User-Agent, and preserves CSS/font/image asset loads.
     """
 
-    TARGET_SITES = [
-        {
-            "name": "Virtusa",
-            "url": "https://www.virtusa.com/careers",
-        },
-    ]
+    TARGET_SITES: List[Dict[str, str]] = []
 
-    def __init__(self):
+    def __init__(self, target_sites: Optional[List[Dict[str, str]]] = None):
         super().__init__("PlaywrightBrowser", max_detail_fetches=10)
+        self.target_sites = (
+            list(self.TARGET_SITES) if target_sites is None else list(target_sites)
+        )
+
+    @staticmethod
+    def _should_block_resource(url: str) -> bool:
+        lower = (url or "").lower()
+        blocked_extensions = (".mp4", ".mp3", ".avi", ".mov", ".webm")
+        blocked_domains = (
+            "google-analytics.com",
+            "googletagmanager.com",
+            "facebook.net",
+            "ads.linkedin.com",
+            "doubleclick.net",
+        )
+        if any(lower.endswith(ext) or f"{ext}?" in lower for ext in blocked_extensions):
+            return True
+        return any(domain in lower for domain in blocked_domains)
 
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         diag = self.reset_diagnostic()
+
+        if not self.target_sites:
+            self.logger.info("No browser-rendered target sites configured; skipping Playwright launch.")
+            self.finalize_diagnostic(
+                empty_confirmed=True,
+                note="No browser-rendered target sites configured; skipped browser launch.",
+            )
+            return found_jobs
 
         try:
             from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
@@ -50,27 +72,11 @@ class PlaywrightScraper(BaseScraper):
                     ],
                 )
                 context = browser.new_context(
-                    user_agent=(
-                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/120.0.0.0 Safari/537.36"
-                    ),
                     viewport={"width": 1280, "height": 720},
                 )
 
                 def block_unnecessary_resources(route):
-                    url = route.request.url.lower()
-                    blocked_extensions = [
-                        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
-                        ".woff", ".woff2", ".ttf", ".otf", ".mp4", ".mp3",
-                    ]
-                    blocked_domains = [
-                        "google-analytics.com", "googletagmanager.com",
-                        "facebook.net", "ads.linkedin.com", "doubleclick.net",
-                    ]
-                    if any(url.endswith(ext) or ext in url for ext in blocked_extensions):
-                        route.abort()
-                    elif any(domain in url for domain in blocked_domains):
+                    if self._should_block_resource(route.request.url):
                         route.abort()
                     else:
                         route.continue_()
@@ -78,7 +84,7 @@ class PlaywrightScraper(BaseScraper):
                 context.route("**/*", block_unnecessary_resources)
                 page = context.new_page()
 
-                for site in self.TARGET_SITES:
+                for site in self.target_sites:
                     site_name = site["name"]
                     site_url = site["url"]
                     self.logger.info(f"Visiting {site_name} ({site_url})...")
@@ -88,7 +94,7 @@ class PlaywrightScraper(BaseScraper):
                         nav_status = getattr(nav_response, "status", None)
                         if isinstance(nav_status, int):
                             diag.http_status = nav_status
-                            if nav_status in (401, 403):
+                            if nav_status in (401, 403) or self.is_cloudflare_challenge(nav_response):
                                 self.logger.warning(
                                     f"{site_name} blocked automated access (HTTP {nav_status}) at {site_url}."
                                 )

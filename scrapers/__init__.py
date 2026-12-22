@@ -23,6 +23,7 @@ from .codimite import CodimiteScraper
 from .dialog import DialogScraper
 from .ascentic import AscenticScraper
 from .hnb import HnbScraper
+from .virtusa import VirtusaScraper
 
 __all__ = [
     "BaseScraper",
@@ -49,5 +50,6 @@ __all__ = [
     "DialogScraper",
     "AscenticScraper",
     "HnbScraper",
+    "VirtusaScraper",
 ]
 

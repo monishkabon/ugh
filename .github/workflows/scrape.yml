@@ -80,6 +80,7 @@ jobs:
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
           TREND_REPORT_EMAIL: ${{ secrets.TREND_REPORT_EMAIL }}
           STRICT_ROLE_MATCH: ${{ secrets.STRICT_ROLE_MATCH }}
+          ENABLE_VIRTUSA_SCRAPER: ${{ vars.ENABLE_VIRTUSA_SCRAPER || 'false' }}
           CLEAN_JOB_HISTORY: 'true'
           SEND_WEEKLY_REPORT: ${{ (github.event.schedule == '27 3 * * 1' || github.event.inputs.send_weekly_report == 'true') && 'true' || 'false' }}
           SEND_TREND_REPORT: ${{ (github.event.schedule == '37 3 1 * *' || github.event.inputs.send_trend_report == 'true') && 'true' || 'false' }}
