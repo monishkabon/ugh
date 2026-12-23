@@ -27,6 +27,24 @@ on:
         options:
           - 'false'
           - 'true'
+      discord_report_mode:
+        description: 'Discord per-run diagnostic report mode'
+        required: false
+        default: 'always'
+        type: choice
+        options:
+          - 'always'
+          - 'errors'
+          - 'never'
+      run_report_mode:
+        description: 'Personal email diagnostic report mode'
+        required: false
+        default: 'errors'
+        type: choice
+        options:
+          - 'errors'
+          - 'always'
+          - 'never'
 
 # Prevent concurrent runs from colliding on the state branch
 concurrency:
@@ -79,12 +97,28 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
           TREND_REPORT_EMAIL: ${{ secrets.TREND_REPORT_EMAIL }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DISCORD_REPORT_MODE: ${{ github.event.inputs.discord_report_mode || 'always' }}
+          SEND_RUN_REPORT: ${{ github.event.inputs.run_report_mode || 'errors' }}
           STRICT_ROLE_MATCH: ${{ secrets.STRICT_ROLE_MATCH }}
           ENABLE_VIRTUSA_SCRAPER: ${{ vars.ENABLE_VIRTUSA_SCRAPER || 'false' }}
           CLEAN_JOB_HISTORY: 'true'
           SEND_WEEKLY_REPORT: ${{ (github.event.schedule == '27 3 * * 1' || github.event.inputs.send_weekly_report == 'true') && 'true' || 'false' }}
           SEND_TREND_REPORT: ${{ (github.event.schedule == '37 3 1 * *' || github.event.inputs.send_trend_report == 'true') && 'true' || 'false' }}
         run: python main.py
+
+      - name: Ensure GitHub Actions job summary
+        if: ${{ always() }}
+        run: |
+          if [ ! -s "$GITHUB_STEP_SUMMARY" ]; then
+            {
+              echo "## 🚨 Internship Scraper Run Summary — Incomplete"
+              echo ""
+              echo "- **Status**: \`Error\` (scraper process exited before writing summary)"
+              echo "- **Trigger**: \`${{ github.event_name }}\`"
+              echo "- **Backup Log**: Check the \`scraper-logs-${{ github.run_id }}\` artifact if available."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload scraper diagnostic logs
         if: ${{ always() }}
