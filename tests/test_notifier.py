@@ -4,14 +4,18 @@ import unittest
 from unittest.mock import patch, MagicMock
 
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
+from scrapers.base import STATUS_BLOCKED, STATUS_OK, PortalDiagnostic
 from services.job_history import JobObservation
 from services.notifier import (
     format_job_message,
+    format_run_report_message,
     format_trend_digest_message,
     format_weekly_report_message,
+    send_run_report_email,
     send_trend_report_email,
     send_weekly_report_email,
 )
+from services.run_reporter import RunDiagnosticReport, RunErrorRecord
 from services.trend_report import build_trend_report, build_weekly_report
 from utils.role_categories import ROLE_SOFTWARE_DEV
 
@@ -350,6 +354,105 @@ class TestNotifier(unittest.TestCase):
         empty_body = format_weekly_report_message(weekly_report)
         self.assertIn("No Observation Data Yet", empty_body)
         self.assertIn("weekly-job-report.html", empty_body)
+
+    def _sample_run_report(self, run_log: str = "2026-12-23 12:00:00 [ERROR] main: Boom\n") -> RunDiagnosticReport:
+        return RunDiagnosticReport(
+            started_at=datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc),
+            ended_at=datetime(2026, 12, 23, 12, 0, 9, tzinfo=timezone.utc),
+            duration_seconds=9.5,
+            trigger="schedule",
+            mode="normal",
+            total_jobs=7,
+            new_jobs=2,
+            history_ok=True,
+            weekly_ok=True,
+            trend_ok=True,
+            errors=[
+                RunErrorRecord(
+                    stage="TopJobs",
+                    error_type="RuntimeError",
+                    message="<script>alert('xss')</script> failure",
+                )
+            ],
+            portal_diagnostics=[
+                PortalDiagnostic(portal_name="WSO2", status=STATUS_OK, http_status=200, raw_count=4),
+                PortalDiagnostic(
+                    portal_name="Virtusa",
+                    status=STATUS_BLOCKED,
+                    http_status=403,
+                    message="Blocked & gated",
+                ),
+            ],
+            run_log=run_log,
+        )
+
+    @patch("services.notifier.smtplib.SMTP_SSL")
+    @patch("services.notifier.GMAIL_APP_PASSWORD", "mock_password")
+    @patch("services.notifier.GMAIL_ADDRESS", "sender@gmail.com")
+    @patch("services.notifier.NOTIFY_EMAIL", "list1@example.com, list2@example.com")
+    @patch("services.notifier.TREND_REPORT_EMAIL", "personal@example.com")
+    def test_send_run_report_email_exclusively_to_trend_recipient_with_log_attachment(
+        self, mock_smtp_ssl
+    ):
+        mock_server = MagicMock()
+        mock_smtp_ssl.return_value.__enter__.return_value = mock_server
+
+        report = self._sample_run_report(
+            run_log="2026-12-23 [ERROR] main: Failed using mock_password for list1@example.com\n"
+        )
+        html_body = format_run_report_message(report)
+        self.assertNotIn("<script>alert", html_body)
+        self.assertIn("&lt;script&gt;", html_body)
+        self.assertIn("Blocked &amp; gated", html_body)
+
+        ok = send_run_report_email(report)
+        self.assertTrue(ok)
+        self.assertEqual(mock_server.sendmail.call_count, 1)
+
+        from_addr, to_addrs, raw_msg = mock_server.sendmail.call_args[0]
+        self.assertEqual(from_addr, "sender@gmail.com")
+        self.assertEqual(to_addrs, ["personal@example.com"])
+        self.assertNotIn("list1@example.com", raw_msg)
+        self.assertNotIn("list2@example.com", raw_msg)
+
+        parsed = email.message_from_string(raw_msg)
+        self.assertEqual(parsed["To"], "personal@example.com")
+        attachments = [
+            part for part in parsed.walk() if part.get_content_disposition() == "attachment"
+        ]
+        self.assertEqual(len(attachments), 1)
+        self.assertEqual(attachments[0].get_filename(), "run-report.log")
+        attached_log = attachments[0].get_payload(decode=True).decode("utf-8")
+        self.assertNotIn("mock_password", attached_log)
+        self.assertNotIn("list1@example.com", attached_log)
+
+        # Empty run_log omits empty file attachment cleanly
+        mock_server.reset_mock()
+        self.assertTrue(send_run_report_email(self._sample_run_report(run_log="")))
+        _, _, raw_no_att = mock_server.sendmail.call_args[0]
+        parsed_no_att = email.message_from_string(raw_no_att)
+        self.assertEqual(
+            [p for p in parsed_no_att.walk() if p.get_content_disposition() == "attachment"],
+            [],
+        )
+
+    @patch("services.notifier.smtplib.SMTP_SSL")
+    @patch("services.notifier.GMAIL_APP_PASSWORD", "mock_password")
+    @patch("services.notifier.GMAIL_ADDRESS", "sender@gmail.com")
+    @patch("services.notifier.NOTIFY_EMAIL", "list1@example.com, list2@example.com")
+    def test_send_run_report_email_refuses_notify_email_fallback_and_isolates_smtp_errors(
+        self, mock_smtp_ssl
+    ):
+        report = self._sample_run_report()
+        for bad_recipient in ("", "not-an-email", "a@example.com, b@example.com", "a@example.com;b@example.com"):
+            with self.subTest(recipient=bad_recipient):
+                with patch("services.notifier.TREND_REPORT_EMAIL", bad_recipient):
+                    self.assertFalse(send_run_report_email(report))
+        mock_smtp_ssl.assert_not_called()
+
+        mock_smtp_ssl.side_effect = RuntimeError("SMTP connection refused")
+        with patch("services.notifier.TREND_REPORT_EMAIL", "personal@example.com"):
+            self.assertFalse(send_run_report_email(report))
 
 
 if __name__ == "__main__":

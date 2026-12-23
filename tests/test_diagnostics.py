@@ -16,8 +16,11 @@ from scrapers.base import (
 )
 from utils.logging_config import (
     RedactingFilter,
+    attach_run_log_handler,
     cleanup_log_handlers,
+    detach_run_log_handler,
     format_portal_diagnostics,
+    redact_text,
     setup_logging,
 )
 
@@ -137,6 +140,53 @@ class TestDiagnosticsAndLogging(unittest.TestCase):
         record = logging.LogRecord("x", logging.INFO, __file__, 1, "token=%s", ("tok-12345",), None)
         self.assertTrue(rf.filter(record))
         self.assertEqual(record.getMessage(), "token=[REDACTED]")
+
+    def test_discord_webhook_redaction_and_single_run_buffer_isolation(self):
+        webhook = "https://discord.com/api/webhooks/777/ultra-secret-webhook"
+        env_patch = {
+            "DISCORD_WEBHOOK_URL": webhook,
+            "GMAIL_APP_PASSWORD": "my-app-password",
+            "TREND_REPORT_EMAIL": "personal-alert@example.com",
+            "NOTIFY_EMAIL": "sub-a@example.com, sub-b@example.com",
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = os.path.join(tmpdir, "logs", "scraper.log")
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("2026-12-22 00:00:00 [INFO] main: PRIOR_RUN_HISTORICAL_ENTRY\n")
+
+            resolved = None
+            try:
+                with patch.dict(os.environ, env_patch, clear=False):
+                    self.assertEqual(
+                        redact_text(f"Webhook error at {webhook} for sub-b@example.com"),
+                        "Webhook error at [REDACTED] for [REDACTED]",
+                    )
+
+                    resolved = setup_logging(log_file=log_path, level="INFO")
+                    handler_run1 = attach_run_log_handler(level=logging.INFO)
+                    logging.getLogger("tests.run1").info(
+                        f"Run1 started with {webhook} and my-app-password for personal-alert@example.com"
+                    )
+                    run1_log = detach_run_log_handler(handler_run1)
+
+                    self.assertIn("Run1 started with [REDACTED]", run1_log)
+                    self.assertNotIn("PRIOR_RUN_HISTORICAL_ENTRY", run1_log)
+                    self.assertNotIn(webhook, run1_log)
+                    self.assertNotIn("my-app-password", run1_log)
+                    self.assertNotIn("personal-alert@example.com", run1_log)
+
+                    # Second run must not contain Run1 lines or accumulate handlers
+                    handler_run2 = attach_run_log_handler(level=logging.INFO)
+                    logging.getLogger("tests.run2").warning("Run2 isolated warning for sub-a@example.com")
+                    run2_log = detach_run_log_handler(handler_run2)
+
+                    self.assertIn("Run2 isolated warning for [REDACTED]", run2_log)
+                    self.assertNotIn("Run1 started", run2_log)
+                    self.assertNotIn("PRIOR_RUN_HISTORICAL_ENTRY", run2_log)
+                    self.assertNotIn("sub-a@example.com", run2_log)
+            finally:
+                cleanup_log_handlers(resolved)
 
 
 if __name__ == "__main__":

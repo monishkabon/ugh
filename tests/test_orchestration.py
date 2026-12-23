@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch, MagicMock
 
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
-from main import run_scraper
+from main import _parse_args, run_scraper
 import scrapers
 from services.job_history import load_job_history
 
@@ -23,7 +23,7 @@ def _cleanup_log_handler(log_path: str) -> None:
 class TestOrchestration(unittest.TestCase):
     """Integration tests verifying orchestration, history recording, weekly/monthly gating, and recipient/log isolation."""
 
-    def _start_scraper_patches(self, mas_jobs=None):
+    def _start_scraper_patches(self, mas_jobs=None, mock_reporters=True):
         scraper_classes = [
             scrapers.TopJobsScraper,
             scrapers.RoosterScraper,
@@ -52,6 +52,10 @@ class TestOrchestration(unittest.TestCase):
         patches.append(
             patch.object(scrapers.MasScraper, "scrape", return_value=mas_jobs or [])
         )
+        if mock_reporters:
+            patches.append(patch("main.send_discord_run_report", return_value=False))
+            patches.append(patch("main.send_run_report_email", return_value=False))
+            patches.append(patch("main.write_github_step_summary", return_value=False))
         for p in patches:
             p.start()
         return patches
@@ -297,6 +301,14 @@ class TestOrchestration(unittest.TestCase):
         self.assertIn("CLEAN_JOB_HISTORY", content)
         self.assertIn("TREND_REPORT_EMAIL", content)
         self.assertIn("SEND_TREND_REPORT", content)
+        self.assertIn("DISCORD_WEBHOOK_URL", content)
+        self.assertIn("DISCORD_REPORT_MODE", content)
+        self.assertIn("SEND_RUN_REPORT", content)
+        self.assertIn("discord_report_mode", content)
+        self.assertIn("run_report_mode", content)
+        self.assertIn("GITHUB_STEP_SUMMARY", content)
+        self.assertIn("if: ${{ always() }}", content)
+        self.assertIn("logs/scraper.log", content)
         self.assertIn("job_history.jsonl", content)
         self.assertIn("seenjobs.txt", content)
 
@@ -480,6 +492,171 @@ class TestOrchestration(unittest.TestCase):
         finally:
             for p in patches:
                 p.stop()
+
+    @patch("main.send_run_report_email", return_value=True)
+    @patch("main.send_discord_run_report", return_value=True)
+    @patch("main.send_email_notification")
+    @patch("main.save_seen_jobs")
+    @patch("main.load_seen_jobs", return_value=set())
+    @patch("main.PlaywrightScraper")
+    def test_dry_run_skips_outbound_reports_by_default_and_honors_explicit_override(
+        self,
+        mock_playwright_cls,
+        _mock_load_seen,
+        _mock_save_seen,
+        _mock_send_alert,
+        mock_discord,
+        mock_run_email,
+    ):
+        mock_playwright = MagicMock()
+        mock_playwright.name = "PlaywrightBrowser"
+        mock_playwright.scrape.return_value = []
+        mock_playwright_cls.return_value = mock_playwright
+
+        patches = self._start_scraper_patches([], mock_reporters=False)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                history_path = os.path.join(tmpdir, "job_history.jsonl")
+                log_path = os.path.join(tmpdir, "logs", "scraper.log")
+                summary_path = os.path.join(tmpdir, "step_summary.md")
+                env = {
+                    "DISCORD_REPORT_MODE": "always",
+                    "SEND_RUN_REPORT": "always",
+                    "GITHUB_STEP_SUMMARY": summary_path,
+                }
+                try:
+                    with patch.dict(os.environ, env, clear=False):
+                        ok = run_scraper(
+                            history_file=history_path,
+                            log_file=log_path,
+                            dry_run=True,
+                        )
+                        self.assertTrue(ok)
+                        mock_discord.assert_not_called()
+                        mock_run_email.assert_not_called()
+                        self.assertTrue(os.path.exists(summary_path))
+
+                        # Explicit argument overrides dry-run suppression and tags mode='dry-run'
+                        ok_override = run_scraper(
+                            history_file=history_path,
+                            log_file=log_path,
+                            dry_run=True,
+                            discord_report_mode="always",
+                            send_run_report="always",
+                        )
+                        self.assertTrue(ok_override)
+                        mock_discord.assert_called_once()
+                        mock_run_email.assert_called_once()
+                        dispatched_report = mock_discord.call_args[0][0]
+                        self.assertEqual(dispatched_report.mode, "dry-run")
+                finally:
+                    _cleanup_log_handler(log_path)
+        finally:
+            for p in patches:
+                p.stop()
+
+    @patch("main.write_github_step_summary", return_value=True)
+    @patch("main.send_run_report_email")
+    @patch("main.send_discord_run_report")
+    @patch("main.send_email_notification")
+    @patch("main.save_seen_jobs")
+    @patch("main.load_seen_jobs", return_value=set())
+    @patch("main.PlaywrightScraper")
+    def test_run_reporting_captures_single_run_redacted_logs_errors_and_isolates_failures(
+        self,
+        mock_playwright_cls,
+        _mock_load_seen,
+        mock_save_seen,
+        mock_send_alert,
+        mock_discord,
+        mock_run_email,
+        _mock_summary,
+    ):
+        webhook = "https://discord.com/api/webhooks/888/leak-test-secret"
+        mock_playwright = MagicMock()
+        mock_playwright.name = "PlaywrightBrowser"
+        mock_playwright.scrape.side_effect = RuntimeError(
+            f"Browser crashed with {webhook} and secret-pass-999"
+        )
+        mock_playwright_cls.return_value = mock_playwright
+
+        # Simulate both reporters throwing unexpected exceptions — must NOT break alerts or return value!
+        captured_reports = []
+
+        def _failing_discord(rep):
+            captured_reports.append(rep)
+            raise RuntimeError("Discord endpoint down")
+
+        mock_discord.side_effect = _failing_discord
+        mock_run_email.side_effect = RuntimeError("SMTP timeout")
+
+        mas_job = Job(
+            title="Software Engineering Intern",
+            company="MAS Holdings",
+            url="https://example.com/sw-1",
+            source="MAS Holdings",
+        )
+        patches = self._start_scraper_patches([mas_job], mock_reporters=False)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                history_path = os.path.join(tmpdir, "job_history.jsonl")
+                log_path = os.path.join(tmpdir, "logs", "scraper.log")
+                os.makedirs(os.path.dirname(log_path), exist_ok=True)
+                with open(log_path, "w", encoding="utf-8") as fh:
+                    fh.write("2026-12-20 00:00:00 [INFO] main: OLD_HISTORICAL_LOG_LINE\n")
+
+                env = {
+                    "DISCORD_WEBHOOK_URL": webhook,
+                    "GMAIL_APP_PASSWORD": "secret-pass-999",
+                    "NOTIFY_EMAIL": "subscriber-private@example.com",
+                    "DISCORD_REPORT_MODE": "always",
+                    "SEND_RUN_REPORT": "errors",
+                    "GITHUB_EVENT_NAME": "schedule",
+                }
+                try:
+                    with patch.dict(os.environ, env, clear=False):
+                        ok = run_scraper(history_file=history_path, log_file=log_path)
+
+                    # Core exit status remains True because history_ok/weekly_ok/trend_ok succeeded!
+                    self.assertTrue(ok)
+                    mock_send_alert.assert_called_once()
+                    mock_save_seen.assert_called_once()
+                    mock_discord.assert_called_once()
+                    mock_run_email.assert_called_once()
+
+                    self.assertEqual(len(captured_reports), 1)
+                    rep = captured_reports[0]
+                    self.assertEqual(rep.severity, "error")
+                    self.assertEqual(rep.trigger, "schedule")
+                    self.assertEqual(rep.mode, "normal")
+                    self.assertEqual(rep.total_jobs, 1)
+                    self.assertEqual(rep.new_jobs, 1)
+                    self.assertTrue(any(e.stage == "PlaywrightBrowser" for e in rep.errors))
+                    self.assertNotIn("OLD_HISTORICAL_LOG_LINE", rep.run_log)
+                    self.assertNotIn(webhook, rep.run_log)
+                    self.assertNotIn("secret-pass-999", rep.run_log)
+                    self.assertNotIn("subscriber-private@example.com", rep.run_log)
+                    for err in rep.errors:
+                        self.assertNotIn(webhook, err.message)
+                        self.assertNotIn("secret-pass-999", err.message)
+                finally:
+                    _cleanup_log_handler(log_path)
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_cli_parse_args_report_modes(self):
+        defaults = _parse_args([])
+        self.assertIsNone(defaults.discord_report_mode)
+        self.assertIsNone(defaults.send_run_report)
+        self.assertIsNone(defaults.dry_run)
+
+        parsed = _parse_args(
+            ["--dry-run", "--discord-report-mode", "errors", "--send-run-report", "never"]
+        )
+        self.assertTrue(parsed.dry_run)
+        self.assertEqual(parsed.discord_report_mode, "errors")
+        self.assertEqual(parsed.send_run_report, "never")
 
 
 if __name__ == "__main__":
