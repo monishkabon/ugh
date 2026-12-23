@@ -8,11 +8,14 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEEN_JOBS_FILE = os.getenv("SEEN_JOBS_FILE", os.path.join(BASE_DIR, "seenjobs.txt"))
 JOB_HISTORY_FILE = os.getenv("JOB_HISTORY_FILE", os.path.join(BASE_DIR, "job_history.jsonl"))
 
-# Notification credentials
+# Notification credentials and reporting configuration
 GMAIL_ADDRESS = os.getenv("GMAIL_ADDRESS", "")
 GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")
 NOTIFY_EMAIL = os.getenv("NOTIFY_EMAIL", "")
 TREND_REPORT_EMAIL = os.getenv("TREND_REPORT_EMAIL", "")
+DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
+DISCORD_REPORT_MODE = (os.getenv("DISCORD_REPORT_MODE", "always") or "").strip().lower() or "always"
+SEND_RUN_REPORT = (os.getenv("SEND_RUN_REPORT", "errors") or "").strip().lower() or "errors"
 
 # Matching strictness and portal toggles
 STRICT_ROLE_MATCH = os.getenv("STRICT_ROLE_MATCH", "true").lower() == "true"
