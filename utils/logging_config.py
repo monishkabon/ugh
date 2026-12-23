@@ -5,6 +5,7 @@ import os
 from typing import List, Optional, Sequence
 
 from config.settings import (
+    DISCORD_WEBHOOK_URL,
     GMAIL_ADDRESS,
     GMAIL_APP_PASSWORD,
     LOG_LEVEL,
@@ -20,9 +21,11 @@ def _collect_secret_values() -> List[str]:
         GMAIL_APP_PASSWORD,
         GMAIL_ADDRESS,
         TREND_REPORT_EMAIL,
+        DISCORD_WEBHOOK_URL,
         os.getenv("GMAIL_APP_PASSWORD", ""),
         os.getenv("GMAIL_ADDRESS", ""),
         os.getenv("TREND_REPORT_EMAIL", ""),
+        os.getenv("DISCORD_WEBHOOK_URL", ""),
     ]
     raw_notify = f"{NOTIFY_EMAIL},{os.getenv('NOTIFY_EMAIL', '')}"
     for entry in raw_notify.split(","):
@@ -34,34 +37,114 @@ def _collect_secret_values() -> List[str]:
     return sorted(unique, key=len, reverse=True)
 
 
+def redact_text(text: str, extra_secrets: Optional[Sequence[str]] = None) -> str:
+    """Replace all configured and extra secret values in text with [REDACTED]."""
+    if not text:
+        return text
+    secret_set = set(_collect_secret_values())
+    for val in extra_secrets or ():
+        if isinstance(val, str) and val.strip():
+            secret_set.add(val.strip())
+    if not secret_set:
+        return text
+
+    ordered_secrets = sorted(secret_set, key=len, reverse=True)
+    redacted = text
+    for secret in ordered_secrets:
+        if secret in redacted:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
+
+
 class RedactingFilter(logging.Filter):
-    """Logging filter that replaces configured credentials and email addresses with [REDACTED]."""
+    """Logging filter that replaces configured credentials, webhooks, and emails with [REDACTED]."""
 
     def __init__(self, extra_secrets: Optional[Sequence[str]] = None):
         super().__init__()
         self._extra_secrets = list(extra_secrets or ())
 
     def filter(self, record: logging.LogRecord) -> bool:
-        secrets = _collect_secret_values()
-        for val in self._extra_secrets:
-            if val and val.strip() and val.strip() not in secrets:
-                secrets.append(val.strip())
-        if not secrets:
-            return True
-
         try:
             rendered = record.getMessage()
         except Exception:
             return True
 
-        redacted = rendered
-        for secret in secrets:
-            if secret in redacted:
-                redacted = redacted.replace(secret, "[REDACTED]")
+        redacted = redact_text(rendered, extra_secrets=self._extra_secrets)
         if redacted != rendered:
             record.msg = redacted
             record.args = ()
+        if record.exc_text:
+            record.exc_text = redact_text(record.exc_text, extra_secrets=self._extra_secrets)
         return True
+
+
+class RunLogBufferHandler(logging.Handler):
+    """Thread-safe in-memory log handler capturing redacted lines for a single scraper run."""
+
+    def __init__(
+        self,
+        level: int = logging.INFO,
+        extra_secrets: Optional[Sequence[str]] = None,
+    ):
+        super().__init__(level=level)
+        self._extra_secrets = list(extra_secrets or ())
+        self._lines: List[str] = []
+        self.setFormatter(
+            logging.Formatter(
+                fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+        )
+        self.addFilter(RedactingFilter(extra_secrets=self._extra_secrets))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            formatted = self.format(record)
+            redacted = redact_text(formatted, extra_secrets=self._extra_secrets)
+            self._lines.append(redacted)
+        except Exception:
+            self.handleError(record)
+
+    def get_value(self) -> str:
+        """Return all captured redacted log lines for this run joined with newlines."""
+        self.acquire()
+        try:
+            if not self._lines:
+                return ""
+            return "\n".join(self._lines) + "\n"
+        finally:
+            self.release()
+
+
+def attach_run_log_handler(
+    level: Optional[int] = None,
+    extra_secrets: Optional[Sequence[str]] = None,
+) -> RunLogBufferHandler:
+    """Attach a fresh per-run log capture handler to the root logger."""
+    root_logger = logging.getLogger()
+    resolved_level = (
+        level
+        if level is not None
+        else (root_logger.level if root_logger.level != logging.NOTSET else logging.INFO)
+    )
+    handler = RunLogBufferHandler(level=resolved_level, extra_secrets=extra_secrets)
+    root_logger.addHandler(handler)
+    return handler
+
+
+def detach_run_log_handler(handler: Optional[RunLogBufferHandler]) -> str:
+    """Detach and close a per-run log handler, returning its captured redacted log text."""
+    if handler is None:
+        return ""
+    root_logger = logging.getLogger()
+    if handler in root_logger.handlers:
+        root_logger.removeHandler(handler)
+    content = handler.get_value()
+    try:
+        handler.close()
+    except Exception:
+        pass
+    return content
 
 
 def cleanup_log_handlers(log_file: Optional[str] = None) -> None:
@@ -122,7 +205,8 @@ def setup_logging(
 
     # Ensure at least one console handler exists without duplicating on repeated calls.
     has_console = any(
-        isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+        isinstance(h, logging.StreamHandler)
+        and not isinstance(h, (logging.FileHandler, RunLogBufferHandler))
         for h in root_logger.handlers
     )
     if not has_console:

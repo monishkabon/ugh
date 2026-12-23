@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 import html
@@ -15,12 +15,19 @@ from config.settings import (
 )
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
 from services.job_history import ALERT_TYPE_UNKNOWN
+from services.run_reporter import (
+    SEVERITY_DEGRADED,
+    SEVERITY_ERROR,
+    RunDiagnosticReport,
+    truncate_log_attachment,
+)
 from services.trend_report import (
     ALL_CATEGORIES_KEY,
     TrendReport,
     WeeklyReport,
     format_comparison_text,
 )
+from utils.logging_config import redact_text
 from utils.role_categories import ROLE_CATEGORIES
 
 logger = logging.getLogger(__name__)
@@ -492,4 +499,198 @@ def send_weekly_report_email(
         return False
     except Exception as e:
         logger.error(f"Weekly report email error: {e}")
+        return False
+
+
+def _notifier_secrets() -> List[str]:
+    secrets = [GMAIL_APP_PASSWORD, GMAIL_ADDRESS, TREND_REPORT_EMAIL]
+    for entry in (NOTIFY_EMAIL or "").split(","):
+        if entry.strip():
+            secrets.append(entry.strip())
+    return [s for s in secrets if s]
+
+
+def _escape_redacted(text: str) -> str:
+    return html.escape(redact_text(text or "", extra_secrets=_notifier_secrets()))
+
+
+def format_run_report_message(report: RunDiagnosticReport) -> str:
+    """Format a concise HTML diagnostic summary email body for a single scraper run."""
+    sev = report.severity
+    if sev == SEVERITY_ERROR:
+        banner_bg = "#dc2626"
+        heading = "🚨 Scraper Run Report — Error"
+        status_label = "Error"
+    elif sev == SEVERITY_DEGRADED:
+        banner_bg = "#d97706"
+        heading = "⚠️ Scraper Run Report — Degraded"
+        status_label = "Degraded"
+    else:
+        banner_bg = "#16a34a"
+        heading = "✅ Scraper Run Report — Healthy"
+        status_label = "Healthy"
+
+    started_utc = (
+        report.started_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        if report.started_at.tzinfo is not None
+        else report.started_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+    )
+    ended_utc = (
+        report.ended_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        if report.ended_at.tzinfo is not None
+        else report.ended_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+    )
+    stage_health = (
+        "All OK"
+        if not report.failed_stages
+        else f"Failed: {', '.join(report.failed_stages)}"
+    )
+
+    error_items: List[str] = []
+    recorded_stages = set()
+    for err in report.errors:
+        recorded_stages.add(err.stage)
+        error_items.append(
+            f"<li><strong>{_escape_redacted(err.stage)}</strong> "
+            f"({_escape_redacted(err.error_type)}): {_escape_redacted(err.message)}</li>"
+        )
+    for failed_stage in report.failed_stages:
+        if failed_stage not in recorded_stages:
+            error_items.append(
+                f"<li><strong>{_escape_redacted(failed_stage)}</strong>: Stage outcome reported failure.</li>"
+            )
+    errors_html = (
+        f"<ul style='padding-left:18px;font-size:13px;line-height:1.5;margin:0 0 14px;'>{''.join(error_items)}</ul>"
+        if error_items
+        else "<p style='font-size:13px;color:#475569;margin:0 0 14px;'>None</p>"
+    )
+
+    degraded_items: List[str] = []
+    for diag in report.degraded_portals:
+        http_part = f"HTTP {diag.http_status}" if diag.http_status is not None else "HTTP n/a"
+        note_part = f" — {_escape_redacted(diag.message)}" if diag.message else ""
+        degraded_items.append(
+            f"<li><strong>{_escape_redacted(diag.portal_name)}</strong> "
+            f"[{_escape_redacted(diag.status)}, {html.escape(http_part)}]{note_part}</li>"
+        )
+    degraded_html = (
+        f"<ul style='padding-left:18px;font-size:13px;line-height:1.5;margin:0 0 14px;'>{''.join(degraded_items)}</ul>"
+        if degraded_items
+        else "<p style='font-size:13px;color:#475569;margin:0 0 14px;'>None</p>"
+    )
+
+    attachment_note = (
+        "See attached <code>run-report.log</code> for this run's redacted diagnostic log."
+        if report.run_log and report.run_log.strip()
+        else "No log lines were captured for this run."
+    )
+
+    return f"""
+    <div style="font-family:Arial,sans-serif;max-width:680px;margin:0 auto;padding:20px;background:#f8fafc;color:#1e293b;">
+        <div style="background:{banner_bg};color:#ffffff;padding:20px;border-radius:10px 10px 0 0;">
+            <h1 style="margin:0;font-size:20px;">{heading}</h1>
+            <p style="margin:6px 0 0;font-size:13px;opacity:0.9;">
+                {html.escape(started_utc)} &rarr; {html.escape(ended_utc)}
+            </p>
+        </div>
+        <div style="background:#ffffff;padding:20px;border:1px solid #e2e8f0;border-radius:0 0 10px 10px;">
+            <div style="padding:12px 14px;background:#f1f5f9;border-radius:6px;margin-bottom:14px;font-size:13px;line-height:1.6;">
+                <div><strong>Status:</strong> {html.escape(status_label)}</div>
+                <div><strong>Trigger / Mode:</strong> {_escape_redacted(report.mode_label)}</div>
+                <div><strong>Duration:</strong> {report.duration_seconds:.2f}s</div>
+                <div><strong>Jobs Found:</strong> {report.total_jobs} total | <strong>{report.new_jobs} new</strong></div>
+                <div><strong>Stage Health:</strong> {_escape_redacted(stage_health)}</div>
+                <div><strong>Portals Checked:</strong> {len(report.portal_diagnostics)} ({len(report.degraded_portals)} degraded)</div>
+            </div>
+            <h2 style="font-size:15px;margin:14px 0 6px;">Errors / Exceptions</h2>
+            {errors_html}
+            <h2 style="font-size:15px;margin:14px 0 6px;">Degraded Portals</h2>
+            {degraded_html}
+            <p style="font-size:12px;color:#475569;margin:0;">{attachment_note}</p>
+        </div>
+    </div>
+    """
+
+
+def send_run_report_email(
+    report: RunDiagnosticReport,
+    recipient: Optional[str] = None,
+    subject: Optional[str] = None,
+    attachment_filename: str = "run-report.log",
+) -> bool:
+    """
+    Send per-run diagnostic HTML summary and redacted run-report.log strictly to TREND_REPORT_EMAIL.
+    Never falls back to NOTIFY_EMAIL.
+    """
+    if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
+        logger.error(
+            "Run report email failed: Gmail credentials not configured. "
+            "Set GMAIL_ADDRESS and GMAIL_APP_PASSWORD."
+        )
+        return False
+
+    configured_recipient = TREND_REPORT_EMAIL if recipient is None else recipient
+    personal_recipient = _validate_single_trend_recipient(configured_recipient)
+    if not personal_recipient:
+        logger.error(
+            "Run report email aborted: TREND_REPORT_EMAIL must be set to one valid personal email address. "
+            "Refusing to fall back to NOTIFY_EMAIL."
+        )
+        return False
+
+    ended_label = (
+        report.ended_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        if report.ended_at.tzinfo is not None
+        else report.ended_at.strftime("%Y-%m-%d %H:%M UTC")
+    )
+    if report.severity == SEVERITY_ERROR:
+        default_subject = f"🚨 [Error] Scraper Run Report ({ended_label})"
+    elif report.severity == SEVERITY_DEGRADED:
+        default_subject = f"⚠️ [Degraded] Scraper Run Report ({ended_label})"
+    else:
+        default_subject = f"✅ [Healthy] Scraper Run Report ({ended_label})"
+    resolved_subject = subject or default_subject
+
+    try:
+        msg = MIMEMultipart("mixed")
+        msg["From"] = GMAIL_ADDRESS
+        msg["To"] = personal_recipient
+        msg["Subject"] = resolved_subject
+
+        summary_html = format_run_report_message(report)
+        msg.attach(MIMEText(summary_html, "html", "utf-8"))
+
+        attachment_bytes = truncate_log_attachment(
+            report.run_log,
+            extra_secrets=_notifier_secrets(),
+        )
+        if attachment_bytes:
+            attachment = MIMEText(
+                attachment_bytes.decode("utf-8", errors="replace"),
+                "plain",
+                "utf-8",
+            )
+            attachment.add_header(
+                "Content-Disposition",
+                "attachment",
+                filename=attachment_filename,
+            )
+            msg.attach(attachment)
+
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+            server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+            server.sendmail(GMAIL_ADDRESS, [personal_recipient], msg.as_string())
+
+        logger.info("✅ Personal run diagnostic report email sent!")
+        return True
+
+    except smtplib.SMTPAuthenticationError:
+        logger.error(
+            "Run report email failed: Gmail authentication failed. Check your GMAIL_APP_PASSWORD."
+        )
+        return False
+    except Exception as e:
+        logger.error(
+            f"Run report email error: {redact_text(str(e), extra_secrets=_notifier_secrets())}"
+        )
         return False
