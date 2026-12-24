@@ -19,13 +19,11 @@ from services.job_history import (
 from services.notifier import (
     format_job_message,
     send_email_notification,
-    send_run_report_email,
     send_trend_report_email,
     send_weekly_report_email,
 )
 from services.run_reporter import (
     REPORT_MODE_ALWAYS,
-    REPORT_MODE_ERRORS,
     VALID_REPORT_MODES,
     RunDiagnosticReport,
     RunErrorRecord,
@@ -106,10 +104,8 @@ def _dispatch_run_reports(
     is_dry_run: bool,
     discord_mode: str,
     discord_explicit: bool,
-    email_mode: str,
-    email_explicit: bool,
 ) -> None:
-    """Write GitHub step summary and dispatch configured Discord/email run reports safely."""
+    """Write GitHub step summary and dispatch Discord run report safely."""
     try:
         write_github_step_summary(report)
     except Exception as exc:
@@ -126,17 +122,6 @@ def _dispatch_run_reports(
         except Exception as exc:
             logger.warning(f"Discord run report error: {redact_text(str(exc))}")
 
-    if should_send_report(
-        email_mode,
-        is_dry_run=is_dry_run,
-        report=report,
-        explicit_override=email_explicit,
-    ):
-        try:
-            send_run_report_email(report)
-        except Exception as exc:
-            logger.warning(f"Personal run report email error: {redact_text(str(exc))}")
-
 
 def run_scraper(
     send_trend_report: Optional[bool] = None,
@@ -147,19 +132,14 @@ def run_scraper(
     send_weekly_report: Optional[bool] = None,
     dry_run: Optional[bool] = None,
     discord_report_mode: Optional[str] = None,
-    send_run_report: Optional[str] = None,
 ) -> bool:
     """Main entry point — orchestrates concurrent scrapers, deduplicates, records history, and notifies."""
     active_log_file = setup_logging(log_file=log_file)
     run_log_handler = attach_run_log_handler()
     is_dry_run = _should_dry_run(dry_run)
     discord_explicit = discord_report_mode is not None
-    email_explicit = send_run_report is not None
     resolved_discord_mode = resolve_report_mode(
         discord_report_mode, "DISCORD_REPORT_MODE", REPORT_MODE_ALWAYS
-    )
-    resolved_email_mode = resolve_report_mode(
-        send_run_report, "SEND_RUN_REPORT", REPORT_MODE_ERRORS
     )
     trigger = detect_run_trigger()
     mode = "dry-run" if is_dry_run else "normal"
@@ -330,8 +310,6 @@ def run_scraper(
                 is_dry_run=True,
                 discord_mode=resolved_discord_mode,
                 discord_explicit=discord_explicit,
-                email_mode=resolved_email_mode,
-                email_explicit=email_explicit,
             )
             return True
 
@@ -491,8 +469,6 @@ def run_scraper(
             is_dry_run=False,
             discord_mode=resolved_discord_mode,
             discord_explicit=discord_explicit,
-            email_mode=resolved_email_mode,
-            email_explicit=email_explicit,
         )
         return history_ok and trend_ok and weekly_ok
     finally:
@@ -533,12 +509,6 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=None,
         help="Discord per-run diagnostic report mode: always (default), errors, or never.",
     )
-    parser.add_argument(
-        "--send-run-report",
-        choices=VALID_REPORT_MODES,
-        default=None,
-        help="Personal diagnostic email report mode: errors (default), always, or never.",
-    )
     return parser.parse_args(argv)
 
 
@@ -550,7 +520,6 @@ if __name__ == "__main__":
         send_weekly_report=args.send_weekly_report,
         dry_run=args.dry_run,
         discord_report_mode=args.discord_report_mode,
-        send_run_report=args.send_run_report,
     )
     if not ok:
         sys.exit(1)
