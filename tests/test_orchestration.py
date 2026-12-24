@@ -54,7 +54,6 @@ class TestOrchestration(unittest.TestCase):
         )
         if mock_reporters:
             patches.append(patch("main.send_discord_run_report", return_value=False))
-            patches.append(patch("main.send_run_report_email", return_value=False))
             patches.append(patch("main.write_github_step_summary", return_value=False))
         for p in patches:
             p.start()
@@ -303,9 +302,9 @@ class TestOrchestration(unittest.TestCase):
         self.assertIn("SEND_TREND_REPORT", content)
         self.assertIn("DISCORD_WEBHOOK_URL", content)
         self.assertIn("DISCORD_REPORT_MODE", content)
-        self.assertIn("SEND_RUN_REPORT", content)
+        self.assertNotIn("SEND_RUN_REPORT", content)
         self.assertIn("discord_report_mode", content)
-        self.assertIn("run_report_mode", content)
+        self.assertNotIn("run_report_mode", content)
         self.assertIn("GITHUB_STEP_SUMMARY", content)
         self.assertIn("if: ${{ always() }}", content)
         self.assertIn("logs/scraper.log", content)
@@ -493,7 +492,6 @@ class TestOrchestration(unittest.TestCase):
             for p in patches:
                 p.stop()
 
-    @patch("main.send_run_report_email", return_value=True)
     @patch("main.send_discord_run_report", return_value=True)
     @patch("main.send_email_notification")
     @patch("main.save_seen_jobs")
@@ -506,7 +504,6 @@ class TestOrchestration(unittest.TestCase):
         _mock_save_seen,
         _mock_send_alert,
         mock_discord,
-        mock_run_email,
     ):
         mock_playwright = MagicMock()
         mock_playwright.name = "PlaywrightBrowser"
@@ -521,7 +518,6 @@ class TestOrchestration(unittest.TestCase):
                 summary_path = os.path.join(tmpdir, "step_summary.md")
                 env = {
                     "DISCORD_REPORT_MODE": "always",
-                    "SEND_RUN_REPORT": "always",
                     "GITHUB_STEP_SUMMARY": summary_path,
                 }
                 try:
@@ -533,7 +529,6 @@ class TestOrchestration(unittest.TestCase):
                         )
                         self.assertTrue(ok)
                         mock_discord.assert_not_called()
-                        mock_run_email.assert_not_called()
                         self.assertTrue(os.path.exists(summary_path))
 
                         # Explicit argument overrides dry-run suppression and tags mode='dry-run'
@@ -542,11 +537,9 @@ class TestOrchestration(unittest.TestCase):
                             log_file=log_path,
                             dry_run=True,
                             discord_report_mode="always",
-                            send_run_report="always",
                         )
                         self.assertTrue(ok_override)
                         mock_discord.assert_called_once()
-                        mock_run_email.assert_called_once()
                         dispatched_report = mock_discord.call_args[0][0]
                         self.assertEqual(dispatched_report.mode, "dry-run")
                 finally:
@@ -556,7 +549,6 @@ class TestOrchestration(unittest.TestCase):
                 p.stop()
 
     @patch("main.write_github_step_summary", return_value=True)
-    @patch("main.send_run_report_email")
     @patch("main.send_discord_run_report")
     @patch("main.send_email_notification")
     @patch("main.save_seen_jobs")
@@ -569,7 +561,6 @@ class TestOrchestration(unittest.TestCase):
         mock_save_seen,
         mock_send_alert,
         mock_discord,
-        mock_run_email,
         _mock_summary,
     ):
         webhook = "https://discord.com/api/webhooks/888/leak-test-secret"
@@ -580,7 +571,7 @@ class TestOrchestration(unittest.TestCase):
         )
         mock_playwright_cls.return_value = mock_playwright
 
-        # Simulate both reporters throwing unexpected exceptions — must NOT break alerts or return value!
+        # Simulate Discord reporter throwing an unexpected exception — must NOT break alerts or return value!
         captured_reports = []
 
         def _failing_discord(rep):
@@ -588,7 +579,6 @@ class TestOrchestration(unittest.TestCase):
             raise RuntimeError("Discord endpoint down")
 
         mock_discord.side_effect = _failing_discord
-        mock_run_email.side_effect = RuntimeError("SMTP timeout")
 
         mas_job = Job(
             title="Software Engineering Intern",
@@ -610,7 +600,6 @@ class TestOrchestration(unittest.TestCase):
                     "GMAIL_APP_PASSWORD": "secret-pass-999",
                     "NOTIFY_EMAIL": "subscriber-private@example.com",
                     "DISCORD_REPORT_MODE": "always",
-                    "SEND_RUN_REPORT": "errors",
                     "GITHUB_EVENT_NAME": "schedule",
                 }
                 try:
@@ -622,7 +611,6 @@ class TestOrchestration(unittest.TestCase):
                     mock_send_alert.assert_called_once()
                     mock_save_seen.assert_called_once()
                     mock_discord.assert_called_once()
-                    mock_run_email.assert_called_once()
 
                     self.assertEqual(len(captured_reports), 1)
                     rep = captured_reports[0]
@@ -648,15 +636,11 @@ class TestOrchestration(unittest.TestCase):
     def test_cli_parse_args_report_modes(self):
         defaults = _parse_args([])
         self.assertIsNone(defaults.discord_report_mode)
-        self.assertIsNone(defaults.send_run_report)
         self.assertIsNone(defaults.dry_run)
 
-        parsed = _parse_args(
-            ["--dry-run", "--discord-report-mode", "errors", "--send-run-report", "never"]
-        )
+        parsed = _parse_args(["--dry-run", "--discord-report-mode", "errors"])
         self.assertTrue(parsed.dry_run)
         self.assertEqual(parsed.discord_report_mode, "errors")
-        self.assertEqual(parsed.send_run_report, "never")
 
 
 if __name__ == "__main__":
