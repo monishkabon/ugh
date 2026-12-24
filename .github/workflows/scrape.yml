@@ -36,15 +36,6 @@ on:
           - 'always'
           - 'errors'
           - 'never'
-      run_report_mode:
-        description: 'Personal email diagnostic report mode'
-        required: false
-        default: 'errors'
-        type: choice
-        options:
-          - 'errors'
-          - 'always'
-          - 'never'
 
 # Prevent concurrent runs from colliding on the state branch
 concurrency:
@@ -99,7 +90,6 @@ jobs:
           TREND_REPORT_EMAIL: ${{ secrets.TREND_REPORT_EMAIL }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_REPORT_MODE: ${{ github.event.inputs.discord_report_mode || 'always' }}
-          SEND_RUN_REPORT: ${{ github.event.inputs.run_report_mode || 'errors' }}
           STRICT_ROLE_MATCH: ${{ secrets.STRICT_ROLE_MATCH }}
           ENABLE_VIRTUSA_SCRAPER: ${{ vars.ENABLE_VIRTUSA_SCRAPER || 'false' }}
           CLEAN_JOB_HISTORY: 'true'
