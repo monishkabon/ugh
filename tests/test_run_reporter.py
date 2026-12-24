@@ -273,11 +273,11 @@ class TestRunReporter(unittest.TestCase):
                 REPORT_MODE_NEVER,
             )
 
-        with patch.dict(os.environ, {"SEND_RUN_REPORT": "bogus-mode"}, clear=False):
+        with patch.dict(os.environ, {"DISCORD_REPORT_MODE": "bogus-mode"}, clear=False):
             with self.assertLogs("services.run_reporter", level="WARNING"):
                 self.assertEqual(
-                    resolve_report_mode(None, "SEND_RUN_REPORT", REPORT_MODE_ERRORS),
-                    REPORT_MODE_ERRORS,
+                    resolve_report_mode(None, "DISCORD_REPORT_MODE", REPORT_MODE_ALWAYS),
+                    REPORT_MODE_ALWAYS,
                 )
 
         healthy = _make_report()
