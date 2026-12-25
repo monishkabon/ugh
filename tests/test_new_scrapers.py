@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch, MagicMock
-import requests
 
+from scrapers import http_client
 from scrapers.xpressjobs import XpressJobsScraper
 from scrapers.hayleys import HayleysScraper
 from scrapers.keells import KeellsScraper
@@ -14,7 +14,7 @@ class TestXpressJobsScraper(unittest.TestCase):
     def setUp(self):
         self.scraper = XpressJobsScraper(max_recent_pages=1)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_successful(self, mock_get):
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -52,7 +52,7 @@ class TestXpressJobsScraper(unittest.TestCase):
         self.assertEqual(jobs[1].company, "Analytics Corp")
         self.assertEqual(jobs[1].url, "https://xpress.jobs/jobs/view/1003")
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_deduplication(self, mock_get):
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -69,13 +69,13 @@ class TestXpressJobsScraper(unittest.TestCase):
         jobs = self.scraper.scrape()
         self.assertEqual(len(jobs), 1)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_handles_network_error(self, mock_get):
-        mock_get.side_effect = requests.RequestException("Connection timed out")
+        mock_get.side_effect = http_client.RequestException("Connection timed out")
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_entry_level_qualification_and_exclusions(self, mock_get):
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -138,7 +138,7 @@ class TestHayleysScraper(unittest.TestCase):
     def setUp(self):
         self.scraper = HayleysScraper()
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_successful(self, mock_get):
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -185,13 +185,13 @@ class TestHayleysScraper(unittest.TestCase):
         self.assertEqual(jobs[1].title, "Technical Intern - Cloud Services")
         self.assertEqual(jobs[1].company, "Hayleys Business Solutions")
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_handles_network_error(self, mock_get):
-        mock_get.side_effect = requests.RequestException("Gateway error")
+        mock_get.side_effect = http_client.RequestException("Gateway error")
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_entry_level_and_experience_filtering(self, mock_get):
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -246,7 +246,7 @@ class TestKeellsScraper(unittest.TestCase):
     def setUp(self):
         self.scraper = KeellsScraper(max_pages=1)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_successful(self, mock_get):
         sample_html = """
         <html>
@@ -292,13 +292,13 @@ class TestKeellsScraper(unittest.TestCase):
         )
         self.assertEqual(jobs[0].source, "John Keells")
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_handles_network_error(self, mock_get):
-        mock_get.side_effect = requests.RequestException("Connection error")
+        mock_get.side_effect = http_client.RequestException("Connection error")
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_entry_level_with_detail_page_and_error_isolation(self, mock_get):
         list_html = """
         <html>
@@ -339,7 +339,7 @@ class TestKeellsScraper(unittest.TestCase):
             list_resp,
             detail_eligible,
             detail_over_exp,
-            requests.RequestException("Detail timeout"),
+            http_client.RequestException("Detail timeout"),
             empty_resp,
         ]
 

@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch, MagicMock
-import requests
 
+from scrapers import http_client
 from scrapers.linkedin import LinkedInScraper
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
 
@@ -61,7 +61,7 @@ SAMPLE_HTML_RESPONSE = """
 
 
 class TestLinkedInScraper(unittest.TestCase):
-    @patch("scrapers.linkedin.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_scrape_parses_relevant_jobs_and_cleans_urls(self, mock_session_cls):
         mock_session = MagicMock()
         mock_session_cls.return_value = mock_session
@@ -94,7 +94,7 @@ class TestLinkedInScraper(unittest.TestCase):
         )
         self.assertEqual(fullstack_job.company, "W3ICON")
 
-    @patch("scrapers.linkedin.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_query_parameters_sent_to_linkedin(self, mock_session_cls):
         mock_session = MagicMock()
         mock_session_cls.return_value = mock_session
@@ -116,7 +116,7 @@ class TestLinkedInScraper(unittest.TestCase):
         self.assertEqual(params.get("f_TPR"), "r86400")  # past 24 hours
 
     @patch("scrapers.linkedin.time.sleep")
-    @patch("scrapers.linkedin.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_handles_rate_limit_429_gracefully(self, mock_session_cls, _mock_sleep):
         mock_session = MagicMock()
         mock_session_cls.return_value = mock_session
@@ -138,11 +138,11 @@ class TestLinkedInScraper(unittest.TestCase):
         # Scraper should not crash, and should successfully process the 2nd query
         self.assertGreater(len(jobs), 0)
 
-    @patch("scrapers.linkedin.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_handles_request_exception_gracefully(self, mock_session_cls):
         mock_session = MagicMock()
         mock_session_cls.return_value = mock_session
-        mock_session.get.side_effect = requests.RequestException("Connection timeout")
+        mock_session.get.side_effect = http_client.RequestException("Connection timeout")
 
         scraper = LinkedInScraper(location="Sri Lanka", queries=["software intern"])
         jobs = scraper.scrape()
@@ -150,7 +150,7 @@ class TestLinkedInScraper(unittest.TestCase):
         self.assertEqual(jobs, [])
 
     @patch("scrapers.linkedin.time.sleep")
-    @patch("scrapers.linkedin.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_scrape_early_career_filtering_and_detail_inspection(self, mock_session_cls, _mock_sleep):
         search_html = """
         <ul class="jobs-search__results-list">
@@ -228,7 +228,7 @@ class TestLinkedInScraper(unittest.TestCase):
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
     @patch("scrapers.linkedin.time.sleep")
-    @patch("scrapers.linkedin.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_default_queries_include_early_career_and_detail_error_isolated(
         self, mock_session_cls, _mock_sleep
     ):
@@ -261,8 +261,8 @@ class TestLinkedInScraper(unittest.TestCase):
         mock_session_cls.return_value = mock_session
         mock_session.get.side_effect = [
             search_resp,
-            requests.RequestException("Detail timeout"),
-            requests.RequestException("Detail timeout"),
+            http_client.RequestException("Detail timeout"),
+            http_client.RequestException("Detail timeout"),
         ]
 
         scraper = LinkedInScraper(location="Sri Lanka", queries=["graduate qa"])
@@ -272,7 +272,7 @@ class TestLinkedInScraper(unittest.TestCase):
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
     @patch("scrapers.linkedin.time.sleep")
-    @patch("scrapers.linkedin.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_consolidated_queries_and_429_backoff_retry(self, mock_session_cls, mock_sleep):
         default_scraper = LinkedInScraper()
         # Consolidated boolean queries cut volume to <= 3 searches
@@ -296,7 +296,7 @@ class TestLinkedInScraper(unittest.TestCase):
         self.assertLessEqual(wait_s, 17.5)
 
     @patch("scrapers.linkedin.time.sleep")
-    @patch("scrapers.linkedin.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_persistent_429_marks_rate_limited_diagnostic(self, mock_session_cls, mock_sleep):
         mock_session = MagicMock()
         mock_session_cls.return_value = mock_session
@@ -311,7 +311,7 @@ class TestLinkedInScraper(unittest.TestCase):
         self.assertGreaterEqual(wait_s, 10.0)
 
     @patch("scrapers.linkedin.time.sleep")
-    @patch("scrapers.linkedin.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_detail_429_falls_back_immediately_to_snippets_and_tracks_diagnostics(
         self, mock_session_cls, mock_sleep
     ):

@@ -1,9 +1,9 @@
 import json
 import unittest
 from unittest.mock import MagicMock, patch
-import requests
 
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP
+from scrapers import http_client
 from scrapers.codegen import CodeGenScraper
 from scrapers.itpro import ITProScraper
 from scrapers.ninety_nine_x import NinetyNineXScraper
@@ -16,7 +16,7 @@ from scrapers.wso2 import WSO2Scraper
 
 
 class TestEarlyCareerScrapers(unittest.TestCase):
-    @patch("requests.post")
+    @patch("scrapers.http_client.post")
     def test_rooster_early_career_and_error_isolation(self, mock_post):
         ok_resp = MagicMock(status_code=200)
         ok_resp.json.return_value = {
@@ -44,7 +44,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         }
         mock_post.side_effect = [
             ok_resp,
-            requests.RequestException("Timeout on later query"),
+            http_client.RequestException("Timeout on later query"),
             ok_resp,
             ok_resp,
             ok_resp,
@@ -57,7 +57,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
     @patch("time.sleep")
-    @patch("scrapers.workday.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_workday_early_career_with_detail_lookup(
         self, mock_session_cls, _mock_sleep
     ):
@@ -110,7 +110,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertEqual(lseg_session.get.call_count, 3)  # 1 warm-up + 2 detail fetches
         self.assertEqual(sysco_session.get.call_count, 1)  # 1 warm-up
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_codegen_early_career_filtering(self, mock_get):
         list_html = """
         <html><body>
@@ -131,7 +131,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertEqual(jobs[0].title, "Graduate Software Engineer")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_wso2_early_career_filtering(self, mock_get):
         list_html = """
         <html><body>
@@ -151,7 +151,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertEqual(jobs[0].title, "Junior Software Engineer (Sri Lanka)")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_topjobs_early_career_with_detail_lookup(self, mock_get):
         cat1_html = """
         <table>
@@ -184,7 +184,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertEqual(jobs[0].title, "Associate QA Engineer")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_ninety_nine_x_early_career_and_internship_precedence(self, mock_get):
         payload = {
             "props": {
@@ -216,7 +216,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertEqual(by_title["Associate Software Engineer"].alert_type, ALERT_TYPE_ENTRY_LEVEL)
         self.assertEqual(by_title["Trainee Software Engineer"].alert_type, ALERT_TYPE_INTERNSHIP)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_itpro_early_career_with_detail_lookup(self, mock_get):
         list_html = """
         <html><body>
@@ -242,7 +242,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertEqual(jobs[0].title, "Junior Web Developer")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_smartrecruiters_early_career_and_level_filtering(self, mock_get):
         list_resp = MagicMock(status_code=200)
         list_resp.json.return_value = {
@@ -322,7 +322,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertEqual(jobs[0].title, "Graduate Software Engineer")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_topjobs_prioritizes_explicit_early_career_past_twenty_candidates(self, mock_get):
         rows = []
         for idx in range(1, 22):
@@ -372,7 +372,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
         self.assertGreaterEqual(scraper.last_diagnostic.detail_fetches_skipped_cap, 1)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_topjobs_strips_profile_modal_boilerplate(self, mock_get):
         raw_html = (
             "<html><body>"
@@ -385,11 +385,11 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertIn("0-2 years of Python experience", cleaned)
 
     @patch("scrapers.workday.time.sleep")
-    @patch("scrapers.workday.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_workday_429_retry_and_rate_limited_status(self, mock_session_cls, mock_sleep):
         warm_resp = MagicMock(status_code=200, headers={})
         resp_429 = MagicMock(status_code=429, headers={"Retry-After": "12"})
-        resp_429.raise_for_status.side_effect = requests.HTTPError("429 Too Many Requests", response=resp_429)
+        resp_429.raise_for_status.side_effect = http_client.HTTPError("429 Too Many Requests", response=resp_429)
 
         mock_session = MagicMock()
         mock_session.get.return_value = warm_resp
@@ -406,7 +406,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertTrue(any(12.0 <= wait <= 14.0 for wait in sleep_calls))
 
     @patch("time.sleep")
-    @patch("scrapers.workday.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_workday_cloudflare_challenge_skips_lseg_and_collects_sysco_with_detail_throttle(
         self, mock_session_cls, mock_sleep
     ):
@@ -462,7 +462,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         self.assertTrue(any(6.0 <= s <= 7.5 for s in sleep_calls))
         self.assertTrue(any(1.5 <= s <= 2.5 for s in sleep_calls))
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_codegen_empty_confirmed_and_layout_mismatch(self, mock_get):
         empty_html = "<html><body><h3>Featured Roles</h3><p>No roles match your search.</p></body></html>"
         mock_get.return_value = MagicMock(status_code=200, text=empty_html)
@@ -510,7 +510,8 @@ class TestEarlyCareerScrapers(unittest.TestCase):
     def test_playwright_native_ua_and_preserves_css_fonts_images(self, mock_sync_pw):
         from config.settings import DEFAULT_HEADERS
 
-        self.assertNotIn("Chrome/120.0.0.0", DEFAULT_HEADERS["User-Agent"])
+        self.assertNotIn("User-Agent", DEFAULT_HEADERS)
+        self.assertFalse(any(k.lower().startswith("sec-ch-ua") for k in DEFAULT_HEADERS))
 
         pw_cm = MagicMock()
         mock_sync_pw.return_value = pw_cm

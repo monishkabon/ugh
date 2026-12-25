@@ -1,9 +1,9 @@
 import json
 import unittest
 from unittest.mock import MagicMock, patch
-import requests
 
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP
+from scrapers import http_client
 from scrapers.ascentic import AscenticScraper
 from scrapers.cargills import CargillsScraper
 from scrapers.codimite import CodimiteScraper
@@ -22,7 +22,7 @@ class TestMitespScraper(unittest.TestCase):
     def setUp(self):
         self.scraper = MitespScraper()
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_rest_api_pagination_and_classification(self, mock_get):
         page1 = MagicMock(status_code=200)
         page1.json.return_value = {
@@ -73,7 +73,7 @@ class TestMitespScraper(unittest.TestCase):
         self.assertEqual(jobs[1].url, "https://www.careers-page.com/mitesp/job/5W73583R")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_rest_api_empty(self, mock_get):
         resp = MagicMock(status_code=200)
         resp.json.return_value = {"count": 0, "next": None, "results": []}
@@ -82,7 +82,7 @@ class TestMitespScraper(unittest.TestCase):
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_html_fallback_with_detail_page(self, mock_get):
         api_resp = MagicMock(status_code=404)
         html_resp = MagicMock(
@@ -126,9 +126,9 @@ class TestMitespScraper(unittest.TestCase):
         self.assertEqual(jobs[1].url, "https://www.careers-page.com/mitesp/job/JQA456")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_handles_network_error(self, mock_get):
-        mock_get.side_effect = requests.RequestException("Connection timed out")
+        mock_get.side_effect = http_client.RequestException("Connection timed out")
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
@@ -139,7 +139,7 @@ class TestSingerScraper(unittest.TestCase):
     def setUp(self):
         self.scraper = SingerScraper()
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_vacancies_and_classification(self, mock_get):
         html_resp = MagicMock(
             status_code=200,
@@ -187,7 +187,7 @@ class TestSingerScraper(unittest.TestCase):
         self.assertEqual(by_title["Data Analyst"].alert_type, ALERT_TYPE_INTERNSHIP)
         self.assertEqual(by_title["Junior Software Engineer"].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_detail_fallback_when_inline_missing(self, mock_get):
         list_resp = MagicMock(
             status_code=200,
@@ -212,9 +212,9 @@ class TestSingerScraper(unittest.TestCase):
         self.assertEqual(jobs[0].url, "https://star.ai.singersl.lk/apply/ASSOC-QA-1")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_handles_network_error(self, mock_get):
-        mock_get.side_effect = requests.RequestException("DNS error")
+        mock_get.side_effect = http_client.RequestException("DNS error")
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
@@ -225,7 +225,7 @@ class TestCargillsScraper(unittest.TestCase):
     def setUp(self):
         self.scraper = CargillsScraper()
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_api_with_vacancies(self, mock_get):
         api_resp = MagicMock(status_code=200)
         api_resp.json.return_value = {
@@ -259,7 +259,7 @@ class TestCargillsScraper(unittest.TestCase):
         }
         mock_session = MagicMock()
         mock_session.get.side_effect = [MagicMock(status_code=200), api_resp]
-        with patch("requests.Session", return_value=mock_session):
+        with patch("scrapers.http_client.create_session", return_value=mock_session):
             jobs = self.scraper.scrape()
 
         self.assertEqual(len(jobs), 2)
@@ -276,7 +276,7 @@ class TestCargillsScraper(unittest.TestCase):
         self.assertEqual(jobs[1].company, "Cargills Ceylon")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_scrape_api_empty_vacancies(self, mock_session_cls):
         api_resp = MagicMock(status_code=200)
         api_resp.json.return_value = {
@@ -291,10 +291,10 @@ class TestCargillsScraper(unittest.TestCase):
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
-    @patch("requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_scrape_handles_network_error(self, mock_session_cls):
         mock_session = MagicMock()
-        mock_session.get.side_effect = requests.RequestException("Timeout")
+        mock_session.get.side_effect = http_client.RequestException("Timeout")
         mock_session_cls.return_value = mock_session
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
@@ -306,7 +306,7 @@ class TestOctaveScraper(unittest.TestCase):
     def setUp(self):
         self.scraper = OctaveScraper()
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_career_cards_and_detail_lookup(self, mock_get):
         list_resp = MagicMock(
             status_code=200,
@@ -370,9 +370,9 @@ class TestOctaveScraper(unittest.TestCase):
         self.assertEqual(jobs[1].url, "https://careers.keells.com/job-invite/13302/")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_handles_network_error(self, mock_get):
-        mock_get.side_effect = requests.RequestException("Connection reset")
+        mock_get.side_effect = http_client.RequestException("Connection reset")
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
@@ -383,7 +383,7 @@ class TestCodimiteScraper(unittest.TestCase):
     def setUp(self):
         self.scraper = CodimiteScraper()
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_bamboohr_api_and_detail_lookup(self, mock_get):
         list_resp = MagicMock(status_code=200)
         list_resp.json.return_value = {
@@ -457,7 +457,7 @@ class TestCodimiteScraper(unittest.TestCase):
         self.assertEqual(jobs[2].url, "https://codimitepvt.bamboohr.com/careers/98")
         self.assertEqual(jobs[2].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_html_fallback_openings_section(self, mock_get):
         api_resp = MagicMock(status_code=503)
         html_resp = MagicMock(
@@ -490,9 +490,9 @@ class TestCodimiteScraper(unittest.TestCase):
         self.assertEqual(jobs[1].title, "Junior QA Engineer")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_handles_network_error(self, mock_get):
-        mock_get.side_effect = requests.RequestException("Timeout")
+        mock_get.side_effect = http_client.RequestException("Timeout")
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
@@ -503,7 +503,7 @@ class TestDialogScraper(unittest.TestCase):
     def setUp(self):
         self.scraper = DialogScraper()
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_jobs_and_inline_details(self, mock_get):
         html_resp = MagicMock(
             status_code=200,
@@ -553,7 +553,7 @@ class TestDialogScraper(unittest.TestCase):
         self.assertEqual(jobs[1].title, "Associate Data Analyst")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_normalizes_interns_company_label(self, mock_get):
         html_resp = MagicMock(
             status_code=200,
@@ -572,9 +572,9 @@ class TestDialogScraper(unittest.TestCase):
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0].company, "Dialog Axiata PLC")
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_handles_network_error(self, mock_get):
-        mock_get.side_effect = requests.RequestException("SSL error")
+        mock_get.side_effect = http_client.RequestException("SSL error")
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
@@ -582,7 +582,7 @@ class TestDialogScraper(unittest.TestCase):
 class TestSmartRecruitersLocationFilter(unittest.TestCase):
     """Test suite verifying IFS SmartRecruiters filters to Sri Lanka or remote."""
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_filters_non_lanka_non_remote_and_includes_igt1_and_remote(self, mock_get):
         resp = MagicMock(status_code=200)
         resp.json.return_value = {
@@ -657,7 +657,7 @@ class TestAscenticScraper(unittest.TestCase):
     def setUp(self):
         self.scraper = AscenticScraper()
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_json_feed_and_classification(self, mock_get):
         feed_resp = MagicMock(status_code=200)
         feed_resp.json.return_value = {
@@ -696,7 +696,7 @@ class TestAscenticScraper(unittest.TestCase):
         self.assertEqual(jobs[1].title, "Junior QA Engineer")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_html_fallback(self, mock_get):
         feed_resp = MagicMock(status_code=503)
         html_resp = MagicMock(
@@ -732,9 +732,9 @@ class TestAscenticScraper(unittest.TestCase):
         self.assertEqual(jobs[1].title, "Junior Software Engineer")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_handles_network_error(self, mock_get):
-        mock_get.side_effect = requests.RequestException("Timeout")
+        mock_get.side_effect = http_client.RequestException("Timeout")
         self.assertEqual(self.scraper.scrape(), [])
 
 
@@ -744,7 +744,7 @@ class TestHnbScraper(unittest.TestCase):
     def setUp(self):
         self.scraper = HnbScraper(max_pages=2, page_size=50)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_hnb_organization_jobs(self, mock_get):
         api_resp = MagicMock(status_code=200)
         api_resp.json.return_value = {
@@ -789,16 +789,16 @@ class TestHnbScraper(unittest.TestCase):
         self.assertEqual(jobs[1].title, "Junior Software Engineer")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_handles_network_error(self, mock_get):
-        mock_get.side_effect = requests.RequestException("Network down")
+        mock_get.side_effect = http_client.RequestException("Network down")
         self.assertEqual(self.scraper.scrape(), [])
 
 
 class TestNinetyNineXNestedHydration(unittest.TestCase):
     """Test suite verifying 99x nested React4XP hydration JSON parsing."""
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_nested_react4xp_components_with_title_field(self, mock_get):
         payload = {
             "command": "hydrate",
@@ -852,7 +852,7 @@ class TestNinetyNineXNestedHydration(unittest.TestCase):
 class TestCoverageRegressions(unittest.TestCase):
     """Regression tests for generic-title internships and missing role aliases."""
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_dialog_matches_generic_internship_via_inline_details_and_ml_engineer(self, mock_get):
         html_doc = """
         <html><body>
@@ -897,7 +897,7 @@ class TestCoverageRegressions(unittest.TestCase):
         self.assertTrue(by_job["Intern - Dialog Enterprise"].match_basis.startswith("detail_role:"))
         self.assertTrue(by_job["ML Engineer"].match_basis.startswith("entry_level:"))
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_octave_matches_analytics_delivery_associate(self, mock_get):
         list_html = """
         <html><body>
@@ -917,8 +917,8 @@ class TestCoverageRegressions(unittest.TestCase):
         self.assertEqual(jobs[0].title, "Analytics Delivery Associate")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.Session")
-    @patch("requests.get")
+    @patch("scrapers.http_client.create_session")
+    @patch("scrapers.http_client.get")
     def test_cargills_distinguishes_api_error_from_empty_confirmed(self, mock_get, mock_session_cls):
         # First call: IsSuccessfull=false with no JobTypes metadata -> api_error
         err_resp = MagicMock(status_code=200)
