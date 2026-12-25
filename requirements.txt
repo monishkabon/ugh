@@ -1,4 +1,6 @@
 playwright
+curl_cffi>=0.17.1
+# Retained solely for non-scraper Discord multipart webhook uploads (services/run_reporter.py)
 requests
 beautifulsoup4
 python-dotenv
