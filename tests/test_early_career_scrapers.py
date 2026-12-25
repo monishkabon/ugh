@@ -407,10 +407,76 @@ class TestEarlyCareerScrapers(unittest.TestCase):
 
     @patch("time.sleep")
     @patch("scrapers.http_client.create_session")
-    def test_workday_cloudflare_challenge_skips_lseg_and_collects_sysco_with_detail_throttle(
+    def test_workday_warmup_headers_and_warmup_429_fallback_to_post_200(
+        self, mock_session_cls, _mock_sleep
+    ):
+        cf_warm_resp = MagicMock(status_code=429, headers={"Cf-Mitigated": "challenge"})
+        sysco_warm_resp = MagicMock(status_code=200, headers={})
+
+        lseg_search_resp = MagicMock(status_code=200, headers={})
+        lseg_search_resp.json.return_value = {
+            "total": 1,
+            "jobPostings": [
+                {
+                    "title": "Software Engineering Intern",
+                    "externalPath": "/job/Colombo/SE-Intern_1",
+                    "bulletFields": ["Colombo"],
+                }
+            ],
+        }
+        empty_resp = MagicMock(status_code=200, headers={})
+        empty_resp.json.return_value = {"total": 0, "jobPostings": []}
+
+        lseg_session = MagicMock()
+        lseg_session.get.return_value = cf_warm_resp
+        lseg_session.post.side_effect = [lseg_search_resp, empty_resp, empty_resp]
+
+        sysco_session = MagicMock()
+        sysco_session.get.return_value = sysco_warm_resp
+        sysco_session.post.return_value = empty_resp
+
+        mock_session_cls.side_effect = [lseg_session, sysco_session]
+
+        scraper = WorkdayScraper()
+        jobs = scraper.scrape()
+
+        # Sessions created with empty headers so curl_cffi emits native Chrome HTML navigation headers
+        self.assertEqual(mock_session_cls.call_count, 2)
+        for call in mock_session_cls.call_args_list:
+            init_headers = call.kwargs.get("headers", {})
+            self.assertEqual(init_headers, {})
+            self.assertNotIn("Accept", init_headers)
+            self.assertNotIn("Content-Type", init_headers)
+            self.assertNotIn("Referer", init_headers)
+
+        # Warm-up GET omits API headers
+        lseg_warm_kwargs = lseg_session.get.call_args.kwargs
+        self.assertNotIn("headers", lseg_warm_kwargs)
+
+        # POST API call still runs despite warm-up 429 and sends JSON + Referer headers
+        self.assertEqual(lseg_session.post.call_count, 3)
+        post_headers = lseg_session.post.call_args_list[0].kwargs["headers"]
+        self.assertEqual(post_headers["Accept"], "application/json")
+        self.assertEqual(post_headers["Content-Type"], "application/json")
+        self.assertEqual(post_headers["Referer"], "https://lseg.wd3.myworkdayjobs.com/Careers")
+
+        # LSEG job collected and portal stays healthy (not marked rate_limited)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].title, "Software Engineering Intern (Colombo)")
+        self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
+        self.assertEqual(scraper.last_diagnostic.status, "ok")
+        self.assertEqual(scraper.last_diagnostic.http_status, 200)
+
+    @patch("time.sleep")
+    @patch("scrapers.http_client.create_session")
+    def test_workday_cloudflare_challenge_posts_and_marks_rate_limited_when_post_429(
         self, mock_session_cls, mock_sleep
     ):
         cf_warm_resp = MagicMock(status_code=429, headers={"Cf-Mitigated": "challenge"})
+        cf_post_resp = MagicMock(status_code=429, headers={"Cf-Mitigated": "challenge"})
+        cf_post_resp.raise_for_status.side_effect = http_client.HTTPError(
+            "429 Too Many Requests", response=cf_post_resp
+        )
         sysco_warm_resp = MagicMock(status_code=200, headers={})
 
         sysco_search_resp = MagicMock(status_code=200, headers={})
@@ -441,6 +507,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
 
         lseg_session = MagicMock()
         lseg_session.get.return_value = cf_warm_resp
+        lseg_session.post.return_value = cf_post_resp
 
         sysco_session = MagicMock()
         sysco_session.get.side_effect = [sysco_warm_resp, detail_429, detail_ok, detail_reject]
@@ -451,16 +518,62 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         scraper = WorkdayScraper()
         jobs = scraper.scrape()
 
-        # LSEG Cloudflare challenge fast-skipped without POSTs; Sysco proceeded cleanly
-        lseg_session.post.assert_not_called()
+        # LSEG still attempted POST after warm-up 429, stopped after POST 429 challenge; Sysco succeeded
+        lseg_session.post.assert_called_once()
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0].title, "Associate Software Engineer (Colombo)")
         self.assertEqual(scraper.last_diagnostic.status, "rate_limited")
+        self.assertEqual(scraper.last_diagnostic.http_status, 429)
         self.assertEqual(scraper.last_diagnostic.detail_429_count, 1)
         # BaseScraper retried detail 429 honoring Retry-After=6 and Workday slept between detail calls
         sleep_calls = [c.args[0] for c in mock_sleep.call_args_list]
         self.assertTrue(any(6.0 <= s <= 7.5 for s in sleep_calls))
         self.assertTrue(any(1.5 <= s <= 2.5 for s in sleep_calls))
+
+    @patch("time.sleep")
+    @patch("scrapers.http_client.create_session")
+    def test_workday_post_403_marks_blocked_and_preserves_sibling_tenant(
+        self, mock_session_cls, _mock_sleep
+    ):
+        lseg_warm_resp = MagicMock(status_code=403, headers={})
+        lseg_post_403 = MagicMock(status_code=403, headers={})
+        lseg_post_403.raise_for_status.side_effect = http_client.HTTPError(
+            "403 Forbidden", response=lseg_post_403
+        )
+
+        sysco_warm_resp = MagicMock(status_code=200, headers={})
+        sysco_search_resp = MagicMock(status_code=200, headers={})
+        sysco_search_resp.json.return_value = {
+            "total": 1,
+            "jobPostings": [
+                {
+                    "title": "Software Engineering Intern",
+                    "externalPath": "/job/Colombo/SE-Intern_9",
+                    "bulletFields": ["Colombo"],
+                }
+            ],
+        }
+
+        lseg_session = MagicMock()
+        lseg_session.get.return_value = lseg_warm_resp
+        lseg_session.post.return_value = lseg_post_403
+
+        sysco_session = MagicMock()
+        sysco_session.get.return_value = sysco_warm_resp
+        sysco_session.post.return_value = sysco_search_resp
+
+        mock_session_cls.side_effect = [lseg_session, sysco_session]
+
+        scraper = WorkdayScraper()
+        jobs = scraper.scrape()
+
+        lseg_session.post.assert_called_once()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].company, "Sysco LABS")
+        self.assertEqual(scraper.last_diagnostic.status, "blocked")
+        self.assertEqual(scraper.last_diagnostic.http_status, 403)
+        self.assertIn("LSEG", scraper.last_diagnostic.message)
+        self.assertIn("403", scraper.last_diagnostic.message)
 
     @patch("scrapers.http_client.get")
     def test_codegen_empty_confirmed_and_layout_mismatch(self, mock_get):

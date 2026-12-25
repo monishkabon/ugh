@@ -57,9 +57,11 @@ class TestSoftSoraScraper(unittest.TestCase):
 
         jobs = self.scraper.scrape()
 
-        # Must only request CAREERS_PAGE_URL (no retired WordPress REST endpoint)
+        # Must only request canonical CAREERS_PAGE_URL (no trailing slash, no retired WordPress REST endpoint)
         mock_get.assert_called_once()
-        self.assertEqual(mock_get.call_args[0][0], SoftSoraScraper.CAREERS_PAGE_URL)
+        self.assertEqual(SoftSoraScraper.CAREERS_PAGE_URL, "https://softsora.com/careers")
+        self.assertEqual(mock_get.call_args[0][0], "https://softsora.com/careers")
+        self.assertEqual(mock_get.call_args.kwargs["curl_options"], SoftSoraScraper.IPV4_CURL_OPTIONS)
 
         self.assertEqual(len(jobs), 3)
         self.assertEqual(jobs[0].title, "Software Engineering Intern")
@@ -225,9 +227,13 @@ class TestSoftSoraScraper(unittest.TestCase):
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0].title, "Software Engineering Intern")
         self.assertEqual(self.scraper.last_diagnostic.status, "ok")
+        from curl_cffi.const import CurlOpt
+
         self.assertEqual(mock_get.call_count, 3)
         for call in mock_get.call_args_list:
-            self.assertEqual(call.kwargs["timeout"], (10, 20))
+            self.assertEqual(call.args[0], "https://softsora.com/careers")
+            self.assertEqual(call.kwargs["timeout"], (15, 30))
+            self.assertEqual(call.kwargs["curl_options"], {CurlOpt.IPRESOLVE: 1})
         self.assertEqual(mock_sleep.call_count, 2)
         first_wait = mock_sleep.call_args_list[0].args[0]
         second_wait = mock_sleep.call_args_list[1].args[0]
