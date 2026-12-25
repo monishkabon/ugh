@@ -2,10 +2,10 @@ import logging
 import random
 import re
 import time
-import requests
 from bs4 import BeautifulSoup
 from typing import List, Optional, Sequence, Tuple
 
+from scrapers import http_client
 from scrapers.base import (
     STATUS_NETWORK_ERROR,
     STATUS_RATE_LIMITED,
@@ -69,7 +69,7 @@ class LinkedInScraper(BaseScraper):
             return self.DETAIL_API_URL.format(job_id=match.group(1))
         return job_url
 
-    def _fetch_query(self, session: requests.Session, query: str) -> Optional[requests.Response]:
+    def _fetch_query(self, session: http_client.Session, query: str) -> Optional[http_client.Response]:
         params = {
             "keywords": query,
             "location": self.location,
@@ -115,14 +115,13 @@ class LinkedInScraper(BaseScraper):
         rate_limited_queries = 0
         consecutive_429 = 0
 
-        headers = {
+        headers = http_client.sanitize_headers({
             **DEFAULT_HEADERS,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Referer": "https://www.linkedin.com/jobs/search",
-        }
+        })
 
-        session = requests.Session()
-        session.headers.update(headers)
+        session = http_client.create_session(headers=headers)
 
         for idx, query in enumerate(self.queries):
             if idx > 0 and self.request_delay > 0:
@@ -205,7 +204,7 @@ class LinkedInScraper(BaseScraper):
                         (self.candidate_priority(title), title, company, clean_url, snippet_text, listing_html)
                     )
 
-            except requests.RequestException as e:
+            except http_client.RequestException as e:
                 self.logger.warning(f"LinkedIn request failed for query '{query}': {e}")
                 if not any_success and rate_limited_queries == 0:
                     self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))

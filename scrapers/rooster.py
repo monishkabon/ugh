@@ -1,6 +1,6 @@
-import requests
 from typing import List
 
+from scrapers import http_client
 from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper, extract_dict_details
 from models.job import Job
 from utils.text import clean_text
@@ -45,7 +45,7 @@ class RoosterScraper(BaseScraper):
                     "page": 1,
                     "filters": {},
                 }
-                response = requests.post(
+                response = http_client.post(
                     self.SEARCH_API_URL, headers=headers, json=payload, timeout=15
                 )
                 diag.http_status = response.status_code
@@ -99,7 +99,7 @@ class RoosterScraper(BaseScraper):
                     else:
                         diag.record_skip(self.classify_skip_reason(title, details=details))
 
-            except requests.RequestException as e:
+            except http_client.RequestException as e:
                 self.logger.error(f"Rooster API scrape failed for query '{query}': {e}")
                 if not any_success:
                     self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))

@@ -1,7 +1,7 @@
 import html
 from typing import List, Set
-import requests
 
+from scrapers import http_client
 from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper, extract_dict_details
 from models.job import Job
 from utils.text import clean_text
@@ -52,7 +52,7 @@ class HnbScraper(BaseScraper):
                     f"{self.API_URL}?page={page}&pageSize={self.page_size}"
                     f"&sortBy=SortedCreateDate+DESC&organizationId={self.ORGANIZATION_ID}"
                 )
-                response = requests.get(url, headers=headers, timeout=20)
+                response = http_client.get(url, headers=headers, timeout=20)
                 diag.http_status = response.status_code
                 response.raise_for_status()
                 any_success = True
@@ -127,7 +127,7 @@ class HnbScraper(BaseScraper):
                 if len(jobs) < self.page_size:
                     break
 
-            except requests.RequestException as e:
+            except http_client.RequestException as e:
                 self.logger.error(f"HNB scrape failed on page {page}: {e}")
                 if not any_success:
                     self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))

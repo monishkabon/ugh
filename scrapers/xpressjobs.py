@@ -1,7 +1,7 @@
 import urllib.parse
-import requests
 from typing import List, Set, Tuple
 
+from scrapers import http_client
 from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper, extract_dict_details
 from models.job import Job
 from utils.text import clean_text
@@ -89,7 +89,7 @@ class XpressJobsScraper(BaseScraper):
     ) -> bool:
         diag = self.last_diagnostic
         try:
-            response = requests.get(url, headers=headers, timeout=25)
+            response = http_client.get(url, headers=headers, timeout=25)
             diag.http_status = response.status_code
             response.raise_for_status()
             data = response.json()
@@ -141,7 +141,7 @@ class XpressJobsScraper(BaseScraper):
                 )
             return True
 
-        except requests.RequestException as e:
+        except http_client.RequestException as e:
             self.logger.error(f"Request failed for XpressJobs URL {url}: {e}")
             if diag.raw_count == 0:
                 self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))

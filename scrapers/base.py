@@ -8,10 +8,10 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from bs4 import BeautifulSoup
-import requests
 
 from config.settings import DEFAULT_HEADERS, DEFAULT_MAX_DETAIL_FETCHES as SETTINGS_MAX_DETAIL_FETCHES
 from models.job import ALERT_TYPE_ENTRY_LEVEL, Job
+from scrapers import http_client
 from utils.matcher import (
     classify_job_alert_type,
     classify_job_with_basis,
@@ -324,7 +324,7 @@ class BaseScraper(ABC):
         headers: Optional[dict] = None,
         listing_html: str = "",
         timeout: int = 15,
-        session: Optional[requests.Session] = None,
+        session: Optional[http_client.Session] = None,
         json_extractor: Optional[Callable[[Any], str]] = None,
         max_429_retries: int = 2,
         backoff_delays: Sequence[float] = (5.0, 15.0),
@@ -333,14 +333,16 @@ class BaseScraper(ABC):
         """Fetch and extract detail text for a candidate posting with bounded 429 backoff."""
         self._last_detail_http_status = None
         self.last_diagnostic.detail_fetches_used += 1
-        req_headers = headers if headers is not None else DEFAULT_HEADERS
+        req_headers = http_client.sanitize_headers(
+            headers if headers is not None else DEFAULT_HEADERS
+        )
 
         for attempt in range(max_429_retries + 1):
             try:
                 response = (
                     session.get(url, headers=req_headers, timeout=timeout)
                     if session is not None
-                    else requests.get(url, headers=req_headers, timeout=timeout)
+                    else http_client.get(url, headers=req_headers, timeout=timeout)
                 )
                 raw_status = getattr(response, "status_code", 200)
                 status_code = raw_status if isinstance(raw_status, int) else 200

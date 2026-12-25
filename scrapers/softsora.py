@@ -4,9 +4,9 @@ import re
 import time
 import urllib.parse
 from typing import Any, List, Optional, Sequence, Set, Tuple
-import requests
 from bs4 import BeautifulSoup
 
+from scrapers import http_client
 from scrapers.base import (
     STATUS_LAYOUT_MISMATCH,
     STATUS_NETWORK_ERROR,
@@ -216,12 +216,12 @@ class SoftSoraScraper(BaseScraper):
                                 continue
         return candidates
 
-    def _fetch_careers_page(self) -> Optional[requests.Response]:
+    def _fetch_careers_page(self) -> Optional[http_client.Response]:
         """Fetch SoftSora careers page with bounded retry/backoff on transient network or server errors."""
         diag = self.last_diagnostic
         for attempt in range(self.max_retries + 1):
             try:
-                response = requests.get(self.CAREERS_PAGE_URL, headers=DEFAULT_HEADERS, timeout=(10, 20))
+                response = http_client.get(self.CAREERS_PAGE_URL, headers=DEFAULT_HEADERS, timeout=(10, 20))
                 raw_status = getattr(response, "status_code", 200)
                 status_code = raw_status if isinstance(raw_status, int) else 200
                 diag.http_status = status_code
@@ -270,7 +270,7 @@ class SoftSoraScraper(BaseScraper):
                 response.raise_for_status()
                 return response
 
-            except requests.RequestException as exc:
+            except http_client.RequestException as exc:
                 if attempt < self.max_retries:
                     wait_s = self.compute_backoff_delay(
                         attempt + 1,

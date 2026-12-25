@@ -1,7 +1,7 @@
 import html
 from typing import List, Set
-import requests
 
+from scrapers import http_client
 from scrapers.base import (
     STATUS_API_ERROR,
     STATUS_NETWORK_ERROR,
@@ -34,19 +34,19 @@ class CargillsScraper(BaseScraper):
         diag = self.reset_diagnostic()
 
         try:
-            session = requests.Session()
+            session = http_client.create_session()
             # Warm session cookies from the landing page before calling the JSON endpoint
             try:
                 session.get(self.BASE_URL, headers=DEFAULT_HEADERS, timeout=15)
-            except requests.RequestException as warm_err:
+            except http_client.RequestException as warm_err:
                 self.logger.warning(f"Cargills session warm-up failed: {warm_err}")
 
-            headers = {
+            headers = http_client.sanitize_headers({
                 **DEFAULT_HEADERS,
                 "Accept": "application/json",
                 "X-Requested-With": "XMLHttpRequest",
                 "Referer": self.BASE_URL,
-            }
+            })
             response = session.get(self.API_URL, headers=headers, timeout=20)
             diag.http_status = response.status_code
             response.raise_for_status()
@@ -157,7 +157,7 @@ class CargillsScraper(BaseScraper):
                 else:
                     diag.record_skip(self.classify_skip_reason(title, details=details))
 
-        except requests.RequestException as e:
+        except http_client.RequestException as e:
             self.logger.error(f"Cargills scrape failed: {e}")
             self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
         except Exception as e:

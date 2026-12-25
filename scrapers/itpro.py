@@ -1,7 +1,7 @@
-import requests
 from bs4 import BeautifulSoup
 from typing import List, Tuple
 
+from scrapers import http_client
 from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper
 from models.job import Job
 from utils.text import clean_text
@@ -10,7 +10,7 @@ from config.settings import DEFAULT_HEADERS
 
 
 class ITProScraper(BaseScraper):
-    """Scrapes itpro.lk using standard requests and BeautifulSoup."""
+    """Scrapes itpro.lk using the shared impersonated HTTP client and BeautifulSoup."""
 
     URL = "https://itpro.lk/jobs/information-technology/"
 
@@ -23,7 +23,7 @@ class ITProScraper(BaseScraper):
         pending_candidates: List[Tuple[int, str, str, str, str]] = []
 
         try:
-            response = requests.get(self.URL, headers=DEFAULT_HEADERS, timeout=20)
+            response = http_client.get(self.URL, headers=DEFAULT_HEADERS, timeout=20)
             diag.http_status = response.status_code
             response.raise_for_status()
             listing_html = response.text if isinstance(response.text, str) else ""
@@ -92,7 +92,7 @@ class ITProScraper(BaseScraper):
                 else:
                     diag.record_skip(self.classify_skip_reason(title, details=details))
 
-        except requests.RequestException as e:
+        except http_client.RequestException as e:
             self.logger.error(f"ITPro scrape failed: {e}")
             self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
         except Exception as e:

@@ -1,8 +1,8 @@
 import re
-import requests
 from bs4 import BeautifulSoup
 from typing import List, Tuple
 
+from scrapers import http_client
 from scrapers.base import (
     STATUS_NETWORK_ERROR,
     BaseScraper,
@@ -45,7 +45,7 @@ class TopJobsScraper(BaseScraper):
 
         for category_url in self.CATEGORY_URLS:
             try:
-                response = requests.get(category_url, headers=DEFAULT_HEADERS, timeout=30)
+                response = http_client.get(category_url, headers=DEFAULT_HEADERS, timeout=30)
                 diag.http_status = response.status_code
                 response.raise_for_status()
                 any_success = True
@@ -104,7 +104,7 @@ class TopJobsScraper(BaseScraper):
                         (self.candidate_priority(title), title, company, job_url, listing_html)
                     )
 
-            except requests.RequestException as e:
+            except http_client.RequestException as e:
                 self.logger.error(f"TopJobs scrape failed for {category_url}: {e}")
                 if not any_success:
                     self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))

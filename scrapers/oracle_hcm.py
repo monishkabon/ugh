@@ -1,9 +1,9 @@
 """Shared base scraper for Oracle Cloud HCM Candidate Experience REST APIs."""
 from typing import Any, List, Set, Tuple
-import requests
 
 from config.settings import DEFAULT_HEADERS
 from models.job import Job
+from scrapers import http_client
 from scrapers.base import (
     STATUS_NETWORK_ERROR,
     BaseScraper,
@@ -81,7 +81,7 @@ class OracleHcmScraper(BaseScraper):
                     f"{self.base_api_url}?onlyData=true&expand=requisitionList.workLocation"
                     f"&finder=findReqs;siteNumber={self.site_number},limit={limit},offset={offset},sortBy=POSTING_DATES_DESC"
                 )
-                response = requests.get(url, headers=headers, timeout=25)
+                response = http_client.get(url, headers=headers, timeout=25)
                 diag.http_status = response.status_code
                 response.raise_for_status()
                 any_success = True
@@ -147,7 +147,7 @@ class OracleHcmScraper(BaseScraper):
                 offset += limit
                 has_more = offset < total_count and len(requisitions) == limit
 
-            except requests.RequestException as e:
+            except http_client.RequestException as e:
                 self.logger.error(f"{self.log_label} API request failed (offset {offset}): {e}")
                 if not any_success:
                     self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
