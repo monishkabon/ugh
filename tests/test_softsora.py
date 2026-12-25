@@ -210,6 +210,32 @@ class TestSoftSoraScraper(unittest.TestCase):
 
     @patch("scrapers.softsora.time.sleep")
     @patch("requests.get")
+    def test_scrape_retries_connect_timeout_with_tuple_timeout_and_backoff(self, mock_get, mock_sleep):
+        ok_resp = MagicMock(
+            status_code=200,
+            text='<html><body><a href="/careers/se-intern">Software Engineering Intern</a></body></html>',
+        )
+        mock_get.side_effect = [
+            requests.exceptions.ConnectTimeout("Connection timed out"),
+            requests.exceptions.ConnectTimeout("Connection timed out"),
+            ok_resp,
+        ]
+
+        jobs = self.scraper.scrape()
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].title, "Software Engineering Intern")
+        self.assertEqual(self.scraper.last_diagnostic.status, "ok")
+        self.assertEqual(mock_get.call_count, 3)
+        for call in mock_get.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], (10, 20))
+        self.assertEqual(mock_sleep.call_count, 2)
+        first_wait = mock_sleep.call_args_list[0].args[0]
+        second_wait = mock_sleep.call_args_list[1].args[0]
+        self.assertTrue(5.1 <= first_wait <= 5.5, f"Unexpected first backoff: {first_wait}")
+        self.assertTrue(10.1 <= second_wait <= 10.5, f"Unexpected second backoff: {second_wait}")
+
+    @patch("scrapers.softsora.time.sleep")
+    @patch("requests.get")
     def test_scrape_handles_exhausted_network_error_without_polluting_prod_log(self, mock_get, mock_sleep):
         mock_get.side_effect = requests.RequestException("Host unreachable")
 

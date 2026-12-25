@@ -48,7 +48,7 @@ class SoftSoraScraper(BaseScraper):
     def __init__(
         self,
         max_retries: int = 2,
-        backoff_delays: Sequence[float] = (1.0, 2.0),
+        backoff_delays: Sequence[float] = (5.0, 10.0),
     ):
         super().__init__("SoftSora")
         self.max_retries = max_retries
@@ -221,7 +221,7 @@ class SoftSoraScraper(BaseScraper):
         diag = self.last_diagnostic
         for attempt in range(self.max_retries + 1):
             try:
-                response = requests.get(self.CAREERS_PAGE_URL, headers=DEFAULT_HEADERS, timeout=20)
+                response = requests.get(self.CAREERS_PAGE_URL, headers=DEFAULT_HEADERS, timeout=(10, 20))
                 raw_status = getattr(response, "status_code", 200)
                 status_code = raw_status if isinstance(raw_status, int) else 200
                 diag.http_status = status_code
