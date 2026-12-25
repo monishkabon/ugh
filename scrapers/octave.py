@@ -1,9 +1,9 @@
 import html
 import urllib.parse
 from typing import List, Set
-import requests
 from bs4 import BeautifulSoup
 
+from scrapers import http_client
 from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper
 from models.job import Job
 from utils.text import clean_text
@@ -26,7 +26,7 @@ class OctaveScraper(BaseScraper):
         diag = self.reset_diagnostic()
 
         try:
-            response = requests.get(self.URL, headers=DEFAULT_HEADERS, timeout=20)
+            response = http_client.get(self.URL, headers=DEFAULT_HEADERS, timeout=20)
             diag.http_status = response.status_code
             response.raise_for_status()
             listing_html = response.text if isinstance(response.text, str) else ""
@@ -87,7 +87,7 @@ class OctaveScraper(BaseScraper):
                 else:
                     diag.record_skip(self.classify_skip_reason(title, details=details))
 
-        except requests.RequestException as e:
+        except http_client.RequestException as e:
             self.logger.error(f"OCTAVE scrape failed: {e}")
             self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
         except Exception as e:

@@ -1,8 +1,8 @@
 import urllib.parse
-import requests
 from bs4 import BeautifulSoup
 from typing import List, Tuple
 
+from scrapers import http_client
 from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper
 from models.job import Job
 from utils.text import clean_text
@@ -25,7 +25,7 @@ class WSO2Scraper(BaseScraper):
         pending_candidates: List[Tuple[int, str, str, str, str]] = []
 
         try:
-            response = requests.get(self.URL, headers=DEFAULT_HEADERS, timeout=20)
+            response = http_client.get(self.URL, headers=DEFAULT_HEADERS, timeout=20)
             diag.http_status = response.status_code
             response.raise_for_status()
             listing_html = response.text if isinstance(response.text, str) else ""
@@ -98,7 +98,7 @@ class WSO2Scraper(BaseScraper):
                 else:
                     diag.record_skip(self.classify_skip_reason(raw_title, details=details))
 
-        except requests.RequestException as e:
+        except http_client.RequestException as e:
             self.logger.error(f"WSO2 static scrape failed: {e}")
             self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
         except Exception as e:

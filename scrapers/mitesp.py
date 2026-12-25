@@ -1,9 +1,9 @@
 import html
 import urllib.parse
 from typing import List, Set
-import requests
 from bs4 import BeautifulSoup
 
+from scrapers import http_client
 from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper, extract_dict_details
 from models.job import Job
 from utils.text import clean_text
@@ -92,11 +92,11 @@ class MitespScraper(BaseScraper):
             page_count = 0
 
             while next_url and page_count < self.max_pages:
-                response = requests.get(next_url, headers=rest_headers, timeout=20)
+                response = http_client.get(next_url, headers=rest_headers, timeout=20)
                 diag.http_status = response.status_code
                 if response.status_code != 200:
                     if page_count == 0:
-                        raise requests.HTTPError(
+                        raise http_client.HTTPError(
                             f"HTTP {response.status_code}", response=response
                         )
                     break
@@ -134,14 +134,14 @@ class MitespScraper(BaseScraper):
 
             self.finalize_diagnostic(empty_confirmed=diag.raw_count == 0)
             return found_jobs
-        except requests.RequestException as e:
+        except http_client.RequestException as e:
             self.logger.warning(f"MITESP REST API query failed, falling back to HTML: {e}")
         except Exception as e:
             self.logger.warning(f"MITESP REST API parsing failed, falling back to HTML: {e}")
 
         # Tier 2: Fallback to HTML parsing of careers-page listing
         try:
-            response = requests.get(self.CAREERS_PAGE_URL, headers=DEFAULT_HEADERS, timeout=20)
+            response = http_client.get(self.CAREERS_PAGE_URL, headers=DEFAULT_HEADERS, timeout=20)
             diag.http_status = response.status_code
             response.raise_for_status()
             listing_html = response.text if isinstance(response.text, str) else ""
@@ -168,7 +168,7 @@ class MitespScraper(BaseScraper):
                     found_jobs,
                 )
 
-        except requests.RequestException as e:
+        except http_client.RequestException as e:
             self.logger.error(f"MITESP HTML scrape failed: {e}")
             self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
         except Exception as e:

@@ -1,6 +1,6 @@
-import requests
 from typing import Any, List, Tuple
 
+from scrapers import http_client
 from scrapers.base import (
     STATUS_NETWORK_ERROR,
     BaseScraper,
@@ -72,7 +72,7 @@ class SmartRecruitersScraper(BaseScraper):
         try:
             while has_more:
                 api_url = f"{self.BASE_API_URL}?offset={offset}&limit={limit}"
-                response = requests.get(api_url, headers=DEFAULT_HEADERS, timeout=30)
+                response = http_client.get(api_url, headers=DEFAULT_HEADERS, timeout=30)
                 diag.http_status = response.status_code
                 response.raise_for_status()
                 any_success = True
@@ -196,7 +196,7 @@ class SmartRecruitersScraper(BaseScraper):
                 else:
                     diag.record_skip(self.classify_skip_reason(raw_title, details=combined_details))
 
-        except requests.RequestException as e:
+        except http_client.RequestException as e:
             self.logger.error(f"IFS SmartRecruiters scrape failed: {e}")
             if not any_success:
                 self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))

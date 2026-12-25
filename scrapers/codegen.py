@@ -1,8 +1,8 @@
 import urllib.parse
-import requests
 from bs4 import BeautifulSoup
 from typing import List
 
+from scrapers import http_client
 from scrapers.base import (
     STATUS_LAYOUT_MISMATCH,
     STATUS_NETWORK_ERROR,
@@ -84,7 +84,7 @@ class CodeGenScraper(BaseScraper):
         diag = self.reset_diagnostic()
 
         try:
-            response = requests.get(self.URL, headers=DEFAULT_HEADERS, timeout=20)
+            response = http_client.get(self.URL, headers=DEFAULT_HEADERS, timeout=20)
             diag.http_status = response.status_code
             response.raise_for_status()
             listing_html = response.text if isinstance(response.text, str) else ""
@@ -136,7 +136,7 @@ class CodeGenScraper(BaseScraper):
                         http_status=response.status_code,
                     )
 
-        except requests.RequestException as e:
+        except http_client.RequestException as e:
             self.logger.error(f"CodeGen static scrape failed: {e}")
             self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
         except Exception as e:

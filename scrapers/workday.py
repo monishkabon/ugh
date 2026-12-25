@@ -1,8 +1,8 @@
 import random
 import time
-import requests
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from scrapers import http_client
 from scrapers.base import (
     STATUS_NETWORK_ERROR,
     STATUS_RATE_LIMITED,
@@ -69,10 +69,9 @@ class WorkdayScraper(BaseScraper):
 
     def _warm_tenant_session(
         self, company_name: str, base_url: str, headers: dict
-    ) -> Tuple[Optional[requests.Session], Optional[int], bool]:
-        """Initialize a reusable requests.Session and warm cookies against the tenant career page."""
-        session = requests.Session()
-        session.headers.update(headers)
+    ) -> Tuple[Optional[http_client.Session], Optional[int], bool]:
+        """Initialize a reusable impersonated Session and warm cookies against the tenant career page."""
+        session = http_client.create_session(headers=headers)
         try:
             warm_resp = session.get(base_url, timeout=15)
             warm_status = getattr(warm_resp, "status_code", 200)
@@ -86,17 +85,17 @@ class WorkdayScraper(BaseScraper):
                     f"(Cloudflare/anti-bot challenge); skipping tenant."
                 )
                 return None, warm_status, True
-        except requests.RequestException as exc:
+        except http_client.RequestException as exc:
             self.logger.warning(f"Workday session warm-up failed for {company_name}: {exc}")
         return session, None, False
 
     def _post_with_retry(
         self,
-        session: requests.Session,
+        session: http_client.Session,
         api_url: str,
         headers: dict,
         payload: dict,
-    ) -> requests.Response:
+    ) -> http_client.Response:
         last_exc: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
@@ -124,7 +123,7 @@ class WorkdayScraper(BaseScraper):
                     time.sleep(wait_s)
                     continue
                 return response
-            except requests.RequestException as exc:
+            except http_client.RequestException as exc:
                 last_exc = exc
                 resp = getattr(exc, "response", None)
                 if getattr(resp, "status_code", None) == 429 and not self.is_cloudflare_challenge(resp):
@@ -147,22 +146,22 @@ class WorkdayScraper(BaseScraper):
                 raise
         if last_exc:
             raise last_exc
-        raise requests.RequestException(f"Workday request failed for {api_url}")
+        raise http_client.RequestException(f"Workday request failed for {api_url}")
 
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_urls = set()
-        pending_candidates: List[Tuple[int, dict, str, str, str, str, str, str, requests.Session]] = []
+        pending_candidates: List[Tuple[int, dict, str, str, str, str, str, str, http_client.Session]] = []
         diag = self.reset_diagnostic()
         any_success = False
         saw_rate_limit = False
         rate_limited_companies: List[str] = []
 
-        headers = {
+        headers = http_client.sanitize_headers({
             **DEFAULT_HEADERS,
             "Accept": "application/json",
             "Content-Type": "application/json",
-        }
+        })
 
         for tenant in self.TENANTS:
             company_name = tenant["company"]
@@ -270,7 +269,7 @@ class WorkdayScraper(BaseScraper):
                         if len(job_postings) < 20 or (total_available and (page + 1) * 20 >= total_available):
                             break
 
-                    except requests.RequestException as e:
+                    except http_client.RequestException as e:
                         resp = getattr(e, "response", None)
                         status_code = getattr(resp, "status_code", None)
                         if status_code == 429:

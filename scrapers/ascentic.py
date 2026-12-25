@@ -1,9 +1,9 @@
 import html
 import urllib.parse
 from typing import List, Set
-import requests
 from bs4 import BeautifulSoup
 
+from scrapers import http_client
 from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper, extract_dict_details
 from models.job import Job
 from utils.text import clean_text
@@ -86,10 +86,10 @@ class AscenticScraper(BaseScraper):
         # Tier 1: Try Teamtailor JSON Feed (/jobs.json)
         try:
             rest_headers = {**DEFAULT_HEADERS, "Accept": "application/json"}
-            response = requests.get(self.FEED_URL, headers=rest_headers, timeout=20)
+            response = http_client.get(self.FEED_URL, headers=rest_headers, timeout=20)
             diag.http_status = response.status_code
             if response.status_code != 200:
-                raise requests.HTTPError(
+                raise http_client.HTTPError(
                     f"HTTP {response.status_code}", response=response
                 )
 
@@ -123,14 +123,14 @@ class AscenticScraper(BaseScraper):
 
             self.finalize_diagnostic(empty_confirmed=diag.raw_count == 0)
             return found_jobs
-        except requests.RequestException as e:
+        except http_client.RequestException as e:
             self.logger.warning(f"Ascentic JSON feed failed, falling back to HTML: {e}")
         except Exception as e:
             self.logger.warning(f"Ascentic JSON feed parsing failed, falling back to HTML: {e}")
 
         # Tier 2: Fallback to HTML parsing of career.ascentic.se/jobs
         try:
-            response = requests.get(
+            response = http_client.get(
                 self.CAREERS_PAGE_URL, headers=DEFAULT_HEADERS, timeout=20
             )
             diag.http_status = response.status_code
@@ -150,7 +150,7 @@ class AscenticScraper(BaseScraper):
                     found_jobs,
                 )
 
-        except requests.RequestException as e:
+        except http_client.RequestException as e:
             self.logger.error(f"Ascentic HTML scrape failed: {e}")
             self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
         except Exception as e:

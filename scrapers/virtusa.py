@@ -4,11 +4,11 @@ import os
 import re
 import urllib.parse
 from typing import Any, Dict, List, Optional, Set, Tuple
-import requests
 from bs4 import BeautifulSoup
 
 from config.settings import DEFAULT_HEADERS, ENABLE_VIRTUSA_SCRAPER
 from models.job import Job
+from scrapers import http_client
 from scrapers.base import (
     STATUS_BLOCKED,
     STATUS_NETWORK_ERROR,
@@ -23,18 +23,19 @@ from utils.text import clean_text
 
 class VirtusaScraper(BaseScraper):
     """
-    Scrapes Sri Lanka openings from Virtusa's Phenom People career portal (mycareer.virtusa.com)
-    via session-warmed POST /widgets (refineSearch) with phApp.ddo / JSON-LD HTML fallback.
-    Disabled by default (ENABLE_VIRTUSA_SCRAPER=false) because Virtusa's domains
-    (mycareer.virtusa.com and www.virtusa.com/careers) enforce Akamai EdgeSuite HTTP 403 WAF
-    blocks on automated clients, while Sri Lanka openings are covered via pipeline aggregators
-    (LinkedIn, Rooster, TopJobs, XpressJobs).
+    Scrapes Sri Lanka openings from Virtusa's Phenom People career portal
+    (www.virtusa.com/careers/job-search) via session-warmed POST /widgets (refineSearch)
+    with phApp.ddo / JSON-LD HTML fallback.
+    Disabled by default (ENABLE_VIRTUSA_SCRAPER=false, opt-in via .env) until one full
+    live run is verified clean, while Sri Lanka openings remain covered via pipeline
+    aggregators (LinkedIn, Rooster, TopJobs, XpressJobs).
     """
 
-    BASE_URL = "https://mycareer.virtusa.com"
-    SEARCH_PAGE_URL = "https://mycareer.virtusa.com/global/en/search-results"
-    WIDGETS_API_URL = "https://mycareer.virtusa.com/widgets"
-    JOB_BASE_URL = "https://mycareer.virtusa.com/global/en/job"
+    ORIGIN_URL = "https://www.virtusa.com"
+    BASE_URL = "https://www.virtusa.com/careers/job-search"
+    SEARCH_PAGE_URL = "https://www.virtusa.com/careers/job-search/global/en/search-results"
+    WIDGETS_API_URL = "https://www.virtusa.com/careers/job-search/widgets"
+    JOB_BASE_URL = "https://www.virtusa.com/careers/job-search/global/en/job"
     COMPANY = "Virtusa"
     AGGREGATOR_FALLBACK_LABEL = "LinkedIn, Rooster, TopJobs, XpressJobs"
 
@@ -214,7 +215,7 @@ class VirtusaScraper(BaseScraper):
                 continue
             link_jobs.append({
                 "title": title,
-                "url": urllib.parse.urljoin(cls.BASE_URL, href),
+                "url": cls._join_portal_url(href),
             })
         return link_jobs
 
@@ -313,11 +314,25 @@ class VirtusaScraper(BaseScraper):
         return ""
 
     @classmethod
+    def _join_portal_url(cls, raw_url: str) -> str:
+        """Resolve a relative or absolute Phenom URL while preserving the /careers/job-search prefix."""
+        cleaned = (raw_url or "").strip()
+        if not cleaned:
+            return cls.SEARCH_PAGE_URL
+        if cleaned.startswith(("http://", "https://")):
+            return cleaned
+        if cleaned.startswith("/careers/job-search"):
+            return urllib.parse.urljoin(cls.ORIGIN_URL, cleaned)
+        if cleaned.startswith("/"):
+            return f"{cls.BASE_URL.rstrip('/')}{cleaned}"
+        return urllib.parse.urljoin(f"{cls.BASE_URL.rstrip('/')}/", cleaned)
+
+    @classmethod
     def _resolve_job_url(cls, item: dict) -> str:
         for key in ("jobUrl", "canonicalUrl", "url", "applyUrl"):
             val = item.get(key)
             if isinstance(val, str) and val.strip():
-                return urllib.parse.urljoin(cls.BASE_URL, val.strip())
+                return cls._join_portal_url(val)
         for id_key in ("jobSeqNo", "reqId", "jobId", "id"):
             val = item.get(id_key)
             if val is not None and str(val).strip():
@@ -407,17 +422,18 @@ class VirtusaScraper(BaseScraper):
             )
             return found_jobs
 
-        session = requests.Session()
-        session.headers.update({
-            **DEFAULT_HEADERS,
-            "Referer": f"{self.BASE_URL}/global/en",
-        })
+        session = http_client.create_session(
+            headers={
+                **DEFAULT_HEADERS,
+                "Referer": f"{self.BASE_URL}/global/en",
+            }
+        )
 
         warmup_html = ""
         any_success = False
         widgets_succeeded = False
 
-        # Step 1: Warm session against dedicated career portal (careers.virtusa.com)
+        # Step 1: Warm session against dedicated Phenom career portal (www.virtusa.com/careers/job-search)
         try:
             warm_resp = session.get(self.SEARCH_PAGE_URL, timeout=20)
             warm_status = getattr(warm_resp, "status_code", None)
@@ -429,7 +445,7 @@ class VirtusaScraper(BaseScraper):
             warm_resp.raise_for_status()
             any_success = True
             warmup_html = warm_resp.text if isinstance(getattr(warm_resp, "text", None), str) else ""
-        except requests.RequestException as exc:
+        except http_client.RequestException as exc:
             resp = getattr(exc, "response", None)
             resp_status = getattr(resp, "status_code", None)
             if resp is not None and self._is_blocked_response(resp):
@@ -439,13 +455,13 @@ class VirtusaScraper(BaseScraper):
             # Continue to Tier 1 API in case direct widgets endpoint is reachable
 
         # Step 2 (Tier 1): Query Phenom People POST /widgets (refineSearch filtered to Sri Lanka)
-        api_headers = {
+        api_headers = http_client.sanitize_headers({
             **DEFAULT_HEADERS,
             "Accept": "application/json, text/plain, */*",
             "Content-Type": "application/json",
-            "Origin": self.BASE_URL,
+            "Origin": self.ORIGIN_URL,
             "Referer": self.SEARCH_PAGE_URL,
-        }
+        })
         for page in range(self.max_pages):
             offset = page * self.page_size
             payload = {
@@ -490,7 +506,7 @@ class VirtusaScraper(BaseScraper):
                 )
                 if len(postings) < self.page_size or (total_hits and offset + len(postings) >= total_hits):
                     break
-            except requests.RequestException as exc:
+            except http_client.RequestException as exc:
                 resp = getattr(exc, "response", None)
                 resp_status = getattr(resp, "status_code", None)
                 if resp is not None and self._is_blocked_response(resp):
@@ -531,7 +547,10 @@ class VirtusaScraper(BaseScraper):
                     try:
                         detail_resp = session.get(
                             job_url,
-                            headers={**DEFAULT_HEADERS, "Referer": self.SEARCH_PAGE_URL},
+                            headers=http_client.sanitize_headers({
+                                **DEFAULT_HEADERS,
+                                "Referer": self.SEARCH_PAGE_URL,
+                            }),
                             timeout=15,
                         )
                         if self._is_blocked_response(detail_resp):
@@ -544,7 +563,7 @@ class VirtusaScraper(BaseScraper):
                             fetched = self._extract_detail_text(getattr(detail_resp, "text", ""))
                             if fetched:
                                 details = " ".join(p for p in (inline_details, fetched) if p)
-                    except requests.RequestException as detail_exc:
+                    except http_client.RequestException as detail_exc:
                         detail_err_resp = getattr(detail_exc, "response", None)
                         if detail_err_resp is not None and self._is_blocked_response(detail_err_resp):
                             detail_blocked = True

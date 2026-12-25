@@ -1,8 +1,8 @@
 import urllib.parse
-import requests
 from bs4 import BeautifulSoup
 from typing import List, Set, Tuple
 
+from scrapers import http_client
 from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper
 from models.job import Job
 from utils.text import clean_text
@@ -40,7 +40,7 @@ class KeellsScraper(BaseScraper):
                 else:
                     url = f"{self.ALL_JOBS_URL}/{offset}/?q=&sortColumn=referencedate&sortDirection=desc"
 
-                response = requests.get(url, headers=DEFAULT_HEADERS, timeout=25)
+                response = http_client.get(url, headers=DEFAULT_HEADERS, timeout=25)
                 diag.http_status = response.status_code
                 response.raise_for_status()
                 any_success = True
@@ -105,7 +105,7 @@ class KeellsScraper(BaseScraper):
                 offset += 10
                 page_count += 1
 
-            except requests.RequestException as e:
+            except http_client.RequestException as e:
                 self.logger.error(f"Keells scrape request failed (offset {offset}): {e}")
                 if not any_success:
                     self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
