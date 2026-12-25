@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from scrapers import http_client
 from scrapers.base import (
+    STATUS_BLOCKED,
     STATUS_NETWORK_ERROR,
     STATUS_RATE_LIMITED,
     BaseScraper,
@@ -68,23 +69,24 @@ class WorkdayScraper(BaseScraper):
         return extract_html_detail_text(info.get("jobDescription", ""))
 
     def _warm_tenant_session(
-        self, company_name: str, base_url: str, headers: dict
+        self, company_name: str, base_url: str
     ) -> Tuple[Optional[http_client.Session], Optional[int], bool]:
-        """Initialize a reusable impersonated Session and warm cookies against the tenant career page."""
-        session = http_client.create_session(headers=headers)
+        """Initialize a reusable impersonated Session and warm cookies with native HTML navigation headers."""
+        session = http_client.create_session(headers={})
         try:
             warm_resp = session.get(base_url, timeout=15)
             warm_status = getattr(warm_resp, "status_code", 200)
-            if isinstance(warm_status, int) and (
-                (warm_status in (403, 429) and self.is_cloudflare_challenge(warm_resp))
-                or warm_status == 403
-            ):
-                self.last_diagnostic.http_status = warm_status
-                self.logger.warning(
-                    f"Workday warm-up for {company_name} hit HTTP {warm_status} "
-                    f"(Cloudflare/anti-bot challenge); skipping tenant."
+            if isinstance(warm_status, int) and warm_status in (403, 429):
+                challenge_note = (
+                    " (Cloudflare challenge)"
+                    if self.is_cloudflare_challenge(warm_resp)
+                    else ""
                 )
-                return None, warm_status, True
+                self.logger.warning(
+                    f"Workday warm-up for {company_name} hit HTTP {warm_status}"
+                    f"{challenge_note}; continuing to POST API."
+                )
+                return session, warm_status, False
         except http_client.RequestException as exc:
             self.logger.warning(f"Workday session warm-up failed for {company_name}: {exc}")
         return session, None, False
@@ -155,7 +157,9 @@ class WorkdayScraper(BaseScraper):
         diag = self.reset_diagnostic()
         any_success = False
         saw_rate_limit = False
+        saw_blocked = False
         rate_limited_companies: List[str] = []
+        blocked_companies: List[str] = []
 
         headers = http_client.sanitize_headers({
             **DEFAULT_HEADERS,
@@ -175,12 +179,8 @@ class WorkdayScraper(BaseScraper):
             tenant_rate_limited = False
 
             tenant_headers = {**headers, "Referer": base_url}
-            session, warm_status, blocked = self._warm_tenant_session(
-                company_name, base_url, tenant_headers
-            )
-            if blocked or session is None:
-                saw_rate_limit = True
-                rate_limited_companies.append(f"{company_name} (HTTP {warm_status} challenge)")
+            session, _, _ = self._warm_tenant_session(company_name, base_url)
+            if session is None:
                 continue
 
             for query in queries:
@@ -287,6 +287,22 @@ class WorkdayScraper(BaseScraper):
                                 f"Workday rate limit reached (HTTP 429) for {company_name} (query '{query}')."
                             )
                             break
+                        if status_code == 403:
+                            saw_blocked = True
+                            tenant_rate_limited = True
+                            if diag.http_status != 429:
+                                diag.http_status = 403
+                            label = (
+                                f"{company_name} (Cloudflare challenge)"
+                                if self.is_cloudflare_challenge(resp)
+                                else f"{company_name} (HTTP 403)"
+                            )
+                            if label not in blocked_companies:
+                                blocked_companies.append(label)
+                            self.logger.warning(
+                                f"Workday access blocked (HTTP 403) for {company_name} (query '{query}')."
+                            )
+                            break
                         self.logger.error(
                             f"Workday scrape failed for {company_name} (query '{query}'): {e}"
                         )
@@ -352,18 +368,33 @@ class WorkdayScraper(BaseScraper):
             else:
                 diag.record_skip(self.classify_skip_reason(raw_title, details=details))
 
-        if saw_rate_limit and not any_success:
-            self.set_diagnostic_status(
-                STATUS_RATE_LIMITED,
-                f"Rate limited (HTTP 429) across queried Workday tenants: {', '.join(rate_limited_companies) or 'all'}.",
-                http_status=429,
-            )
-        elif saw_rate_limit:
-            self.set_diagnostic_status(
-                STATUS_RATE_LIMITED,
-                f"Partial results collected; HTTP 429 on {', '.join(rate_limited_companies)}.",
-                http_status=429,
-            )
+        if saw_rate_limit:
+            all_affected = list(rate_limited_companies) + list(blocked_companies)
+            if not any_success:
+                self.set_diagnostic_status(
+                    STATUS_RATE_LIMITED,
+                    f"Rate limited (HTTP 429) across queried Workday tenants: {', '.join(all_affected) or 'all'}.",
+                    http_status=429,
+                )
+            else:
+                self.set_diagnostic_status(
+                    STATUS_RATE_LIMITED,
+                    f"Partial results collected; HTTP 429 on {', '.join(all_affected)}.",
+                    http_status=429,
+                )
+        elif saw_blocked:
+            if not any_success:
+                self.set_diagnostic_status(
+                    STATUS_BLOCKED,
+                    f"Blocked (HTTP 403) across queried Workday tenants: {', '.join(blocked_companies) or 'all'}.",
+                    http_status=403,
+                )
+            else:
+                self.set_diagnostic_status(
+                    STATUS_BLOCKED,
+                    f"Partial results collected; HTTP 403 on {', '.join(blocked_companies)}.",
+                    http_status=403,
+                )
         else:
             self.finalize_diagnostic(empty_confirmed=any_success and diag.raw_count == 0)
         return found_jobs

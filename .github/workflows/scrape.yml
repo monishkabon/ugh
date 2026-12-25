@@ -36,6 +36,24 @@ on:
           - 'always'
           - 'errors'
           - 'never'
+      impersonate:
+        description: 'Browser impersonation profile override (default uses SCRAPER_IMPERSONATE var or chrome)'
+        required: false
+        default: 'default'
+        type: choice
+        options:
+          - 'default'
+          - 'chrome'
+          - 'firefox'
+          - 'safari'
+      diagnose_softsora:
+        description: 'Run IPv4/IPv6 curl connectivity check against softsora.com/careers'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 # Prevent concurrent runs from colliding on the state branch
 concurrency:
@@ -82,6 +100,22 @@ jobs:
           echo "Loaded seen jobs ($(wc -l < seenjobs.txt | tr -d ' ') entries)"
           echo "Loaded job history ($(wc -l < job_history.jsonl | tr -d ' ') entries)"
 
+      - name: Diagnose SoftSora IPv4/IPv6 connectivity
+        if: ${{ github.event.inputs.diagnose_softsora == 'true' }}
+        run: |
+          echo "=== SoftSora IPv4 check ==="
+          if curl -4 -v --max-time 15 -o /dev/null https://softsora.com/careers; then
+            echo "IPv4 curl exit code: 0"
+          else
+            echo "IPv4 curl exit code: $?"
+          fi
+          echo "=== SoftSora IPv6 check ==="
+          if curl -6 -v --max-time 15 -o /dev/null https://softsora.com/careers; then
+            echo "IPv6 curl exit code: 0"
+          else
+            echo "IPv6 curl exit code: $?"
+          fi
+
       - name: Run scraper
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
@@ -92,6 +126,7 @@ jobs:
           DISCORD_REPORT_MODE: ${{ github.event.inputs.discord_report_mode || 'always' }}
           STRICT_ROLE_MATCH: ${{ secrets.STRICT_ROLE_MATCH }}
           ENABLE_VIRTUSA_SCRAPER: ${{ vars.ENABLE_VIRTUSA_SCRAPER || 'false' }}
+          SCRAPER_IMPERSONATE: ${{ (github.event.inputs.impersonate != '' && github.event.inputs.impersonate != 'default') && github.event.inputs.impersonate || vars.SCRAPER_IMPERSONATE || 'chrome' }}
           CLEAN_JOB_HISTORY: 'true'
           SEND_WEEKLY_REPORT: ${{ (github.event.schedule == '27 3 * * 1' || github.event.inputs.send_weekly_report == 'true') && 'true' || 'false' }}
           SEND_TREND_REPORT: ${{ (github.event.schedule == '37 3 1 * *' || github.event.inputs.send_trend_report == 'true') && 'true' || 'false' }}

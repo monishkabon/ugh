@@ -3,8 +3,9 @@ import random
 import re
 import time
 from bs4 import BeautifulSoup
-from typing import List, Optional, Sequence, Tuple
+from typing import Iterable, List, Optional, Sequence, Set, Tuple
 
+import config.settings as settings
 from scrapers import http_client
 from scrapers.base import (
     STATUS_NETWORK_ERROR,
@@ -13,6 +14,7 @@ from scrapers.base import (
     extract_html_detail_text,
 )
 from models.job import Job
+from services.storage import load_seen_jobs
 from utils.text import clean_text
 from utils.matcher import is_relevant_job
 from config.settings import DEFAULT_HEADERS
@@ -49,8 +51,10 @@ class LinkedInScraper(BaseScraper):
         queries: Optional[List[str]] = None,
         max_retries: int = 2,
         request_delay: float = 4.0,
-        detail_delay: float = 2.5,
+        detail_delay: float = 4.5,
         backoff_delays: Sequence[float] = (10.0, 20.0, 30.0),
+        seen_urls: Optional[Iterable[str]] = None,
+        seen_job_ids: Optional[Iterable[str]] = None,
     ):
         super().__init__("LinkedIn")
         self.location = location
@@ -62,6 +66,24 @@ class LinkedInScraper(BaseScraper):
             *self.DEFAULT_ROLE_QUERIES,
             *self.DEFAULT_EARLY_CAREER_QUERIES,
         ]
+        self._seen_urls: Set[str] = {
+            u.strip() for u in (seen_urls or ()) if isinstance(u, str) and u.strip()
+        }
+        self._seen_job_ids: Optional[Set[str]] = (
+            {jid.strip() for jid in seen_job_ids if isinstance(jid, str) and jid.strip()}
+            if seen_job_ids is not None
+            else None
+        )
+
+    def _load_active_seen_job_ids(self) -> Set[str]:
+        """Return caller-supplied seen job IDs or load from config.settings.SEEN_JOBS_FILE."""
+        if self._seen_job_ids is not None:
+            return set(self._seen_job_ids)
+        try:
+            return set(load_seen_jobs(settings.SEEN_JOBS_FILE))
+        except Exception as exc:
+            self.logger.warning(f"LinkedIn could not load seen jobs file: {exc}")
+            return set()
 
     def _build_detail_url(self, job_url: str) -> str:
         match = re.search(r"-(\d+)(?:/)?$", job_url)
@@ -109,6 +131,8 @@ class LinkedInScraper(BaseScraper):
     def scrape(self) -> List[Job]:
         found_jobs: List[Job] = []
         seen_urls = set()
+        active_seen_urls = self._seen_urls
+        active_seen_job_ids = self._load_active_seen_job_ids()
         pending_candidates: List[Tuple[int, str, str, str, str, str]] = []
         diag = self.reset_diagnostic()
         any_success = False
@@ -198,6 +222,13 @@ class LinkedInScraper(BaseScraper):
                         diag.record_skip(self.classify_skip_reason(title))
                         continue
 
+                    if (
+                        clean_url in active_seen_urls
+                        or Job.compute_job_id(title, company, clean_url) in active_seen_job_ids
+                    ):
+                        diag.record_skip("already_seen")
+                        continue
+
                     snippet = card.find(class_="job-search-card__snippet")
                     snippet_text = extract_html_detail_text(str(snippet)) if snippet else ""
                     pending_candidates.append(
@@ -222,7 +253,7 @@ class LinkedInScraper(BaseScraper):
             if not detail_rate_limited:
                 if diag.detail_fetches_used < self.max_detail_fetches:
                     if self.detail_delay > 0 and (detail_http_calls > 0 or any_success):
-                        time.sleep(self.detail_delay + random.uniform(0.0, 1.0))
+                        time.sleep(self.detail_delay + random.uniform(0.5, 3.0))
                     detail_http_calls += 1
                     details = self.fetch_detail_text(
                         self._build_detail_url(clean_url),
@@ -254,7 +285,7 @@ class LinkedInScraper(BaseScraper):
             else:
                 diag.record_skip(self.classify_skip_reason(title, details=details))
 
-        if rate_limited_queries > 0 or diag.detail_429_count > 0:
+        if rate_limited_queries > 0 or diag.detail_429_count > 1:
             self.set_diagnostic_status(
                 STATUS_RATE_LIMITED,
                 (
@@ -262,6 +293,20 @@ class LinkedInScraper(BaseScraper):
                     f"{diag.detail_429_count} detail request(s)."
                 ),
                 http_status=429,
+            )
+        elif diag.detail_429_count == 1:
+            note = (
+                f"HTTP 429 on 0/{len(self.queries)} search query(ies), "
+                f"1 detail request(s); fell back to card snippets."
+            )
+            self.logger.warning(
+                f"LinkedIn transient detail HTTP 429 ({note}) — keeping portal non-degraded."
+            )
+            if any_success:
+                diag.http_status = 200
+            self.finalize_diagnostic(
+                empty_confirmed=any_success and diag.raw_count == 0,
+                note=note,
             )
         else:
             self.finalize_diagnostic(empty_confirmed=any_success and diag.raw_count == 0)
