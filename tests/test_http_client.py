@@ -103,6 +103,36 @@ class TestHttpClient(unittest.TestCase):
             timeout=(10, 20),
         )
 
+    @patch("scrapers.http_client.cffi_requests.get")
+    def test_get_forwards_curl_options_only_when_provided(self, mock_cffi_get):
+        from curl_cffi.const import CurlIpResolve, CurlOpt
+
+        sentinel = MagicMock(status_code=200)
+        mock_cffi_get.return_value = sentinel
+        opts = {CurlOpt.IPRESOLVE: int(CurlIpResolve.V4)}
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SCRAPER_IMPERSONATE", None)
+            resp = http_client.get(
+                "https://softsora.com/careers",
+                headers={"Accept": "text/html"},
+                timeout=(15, 30),
+                curl_options=opts,
+            )
+
+        self.assertIs(resp, sentinel)
+        mock_cffi_get.assert_called_once_with(
+            "https://softsora.com/careers",
+            headers={"Accept": "text/html"},
+            impersonate="chrome",
+            timeout=(15, 30),
+            curl_options=opts,
+        )
+
+        mock_cffi_get.reset_mock()
+        http_client.get("https://example.com", headers={"Accept": "text/html"}, curl_options=None)
+        self.assertNotIn("curl_options", mock_cffi_get.call_args.kwargs)
+
     @patch("scrapers.http_client.cffi_requests.post")
     def test_post_forwards_impersonate_sanitized_headers_and_json(self, mock_cffi_post):
         sentinel = MagicMock(status_code=200)

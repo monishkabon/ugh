@@ -5,6 +5,7 @@ import time
 import urllib.parse
 from typing import Any, List, Optional, Sequence, Set, Tuple
 from bs4 import BeautifulSoup
+from curl_cffi.const import CurlIpResolve, CurlOpt
 
 from scrapers import http_client
 from scrapers.base import (
@@ -26,7 +27,8 @@ class SoftSoraScraper(BaseScraper):
     payloads and HTML link/Elementor fallback, with bounded retry/backoff for network blips.
     """
 
-    CAREERS_PAGE_URL = "https://softsora.com/careers/"
+    CAREERS_PAGE_URL = "https://softsora.com/careers"
+    IPV4_CURL_OPTIONS = {CurlOpt.IPRESOLVE: int(CurlIpResolve.V4)}
     EMPTY_MARKERS = (
         "no current openings",
         "no open positions",
@@ -221,7 +223,12 @@ class SoftSoraScraper(BaseScraper):
         diag = self.last_diagnostic
         for attempt in range(self.max_retries + 1):
             try:
-                response = http_client.get(self.CAREERS_PAGE_URL, headers=DEFAULT_HEADERS, timeout=(10, 20))
+                response = http_client.get(
+                    self.CAREERS_PAGE_URL,
+                    headers=DEFAULT_HEADERS,
+                    timeout=(15, 30),
+                    curl_options=self.IPV4_CURL_OPTIONS,
+                )
                 raw_status = getattr(response, "status_code", 200)
                 status_code = raw_status if isinstance(raw_status, int) else 200
                 diag.http_status = status_code

@@ -65,9 +65,12 @@ def get(
     url: str,
     headers: Optional[Mapping[str, str]] = None,
     impersonate: Optional[str] = None,
+    curl_options: Optional[Dict[Any, Any]] = None,
     **kwargs: Any,
 ) -> Response:
     """Send a browser-impersonated HTTP GET request."""
+    if curl_options is not None:
+        kwargs["curl_options"] = curl_options
     return cffi_requests.get(
         url,
         headers=sanitize_headers(headers),
