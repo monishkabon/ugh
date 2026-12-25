@@ -3,9 +3,9 @@ from logging.handlers import RotatingFileHandler
 import os
 import unittest
 from unittest.mock import MagicMock, patch
-import requests
 
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP
+from scrapers import http_client
 from scrapers.softsora import SoftSoraScraper
 
 
@@ -15,7 +15,7 @@ class TestSoftSoraScraper(unittest.TestCase):
     def setUp(self):
         self.scraper = SoftSoraScraper()
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_next_data_hydration_with_jobs_and_single_request(self, mock_get):
         next_data = {
             "props": {
@@ -74,7 +74,7 @@ class TestSoftSoraScraper(unittest.TestCase):
         self.assertEqual(jobs[2].title, "Associate Full-Stack Developer")
         self.assertEqual(jobs[2].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_next_app_router_rsc_and_json_ld_jobs(self, mock_get):
         import json
 
@@ -105,7 +105,7 @@ class TestSoftSoraScraper(unittest.TestCase):
         self.assertEqual(set(by_title.keys()), {"Data Analytics Intern", "DevOps Engineering Intern"})
         self.assertEqual(by_title["DevOps Engineering Intern"].url, "https://softsora.com/careers/devops-intern")
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_html_fallback_with_jobs_and_detail_lookup(self, mock_get):
         html_resp = MagicMock(
             status_code=200,
@@ -146,7 +146,7 @@ class TestSoftSoraScraper(unittest.TestCase):
         self.assertEqual(jobs[1].title, "Junior Backend Developer")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_nextjs_talent_pool_empty_confirmed_without_404_warning(self, mock_get):
         html_resp = MagicMock(
             status_code=200,
@@ -162,7 +162,7 @@ class TestSoftSoraScraper(unittest.TestCase):
         self.assertFalse(any("404" in msg for msg in cm.output))
         mock_get.assert_called_once()
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_html_empty_state_marker(self, mock_get):
         html_resp = MagicMock(
             status_code=200,
@@ -182,7 +182,7 @@ class TestSoftSoraScraper(unittest.TestCase):
         self.assertEqual(self.scraper.scrape(), [])
         self.assertEqual(self.scraper.last_diagnostic.status, "empty_confirmed")
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_nextjs_layout_mismatch_flagged(self, mock_get):
         html_resp = MagicMock(
             status_code=200,
@@ -194,13 +194,13 @@ class TestSoftSoraScraper(unittest.TestCase):
         self.assertEqual(self.scraper.last_diagnostic.status, "layout_mismatch")
 
     @patch("scrapers.softsora.time.sleep")
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_retries_transient_network_blip_and_recovers(self, mock_get, mock_sleep):
         ok_resp = MagicMock(
             status_code=200,
             text='<html><body><a href="/careers/se-intern">Software Engineering Intern</a></body></html>',
         )
-        mock_get.side_effect = [requests.RequestException("Temporary DNS blip"), ok_resp]
+        mock_get.side_effect = [http_client.RequestException("Temporary DNS blip"), ok_resp]
 
         jobs = self.scraper.scrape()
         self.assertEqual(len(jobs), 1)
@@ -209,15 +209,15 @@ class TestSoftSoraScraper(unittest.TestCase):
         mock_sleep.assert_called_once()
 
     @patch("scrapers.softsora.time.sleep")
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_retries_connect_timeout_with_tuple_timeout_and_backoff(self, mock_get, mock_sleep):
         ok_resp = MagicMock(
             status_code=200,
             text='<html><body><a href="/careers/se-intern">Software Engineering Intern</a></body></html>',
         )
         mock_get.side_effect = [
-            requests.exceptions.ConnectTimeout("Connection timed out"),
-            requests.exceptions.ConnectTimeout("Connection timed out"),
+            http_client.ConnectTimeout("Connection timed out"),
+            http_client.ConnectTimeout("Connection timed out"),
             ok_resp,
         ]
 
@@ -235,9 +235,9 @@ class TestSoftSoraScraper(unittest.TestCase):
         self.assertTrue(10.1 <= second_wait <= 10.5, f"Unexpected second backoff: {second_wait}")
 
     @patch("scrapers.softsora.time.sleep")
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_handles_exhausted_network_error_without_polluting_prod_log(self, mock_get, mock_sleep):
-        mock_get.side_effect = requests.RequestException("Host unreachable")
+        mock_get.side_effect = http_client.RequestException("Host unreachable")
 
         prod_log = os.path.abspath(
             os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs", "scraper.log")

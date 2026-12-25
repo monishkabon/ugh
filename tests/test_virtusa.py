@@ -2,9 +2,9 @@ import json
 import os
 import unittest
 from unittest.mock import MagicMock, patch
-import requests
 
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP
+from scrapers import http_client
 from scrapers.base import (
     STATUS_BLOCKED,
     STATUS_EMPTY_CONFIRMED,
@@ -18,7 +18,7 @@ from scrapers.virtusa import VirtusaScraper
 class TestVirtusaScraper(unittest.TestCase):
     """Offline unit tests for VirtusaScraper (Phenom widgets API, phApp.ddo/JSON-LD fallback, Sri Lanka filter, block handling, toggle)."""
 
-    @patch("scrapers.virtusa.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_default_disabled_skips_http_and_marks_skipped(self, mock_session_cls):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ENABLE_VIRTUSA_SCRAPER", None)
@@ -31,7 +31,7 @@ class TestVirtusaScraper(unittest.TestCase):
         self.assertFalse(scraper.last_diagnostic.is_degraded)
         self.assertIn("LinkedIn, Rooster, TopJobs, XpressJobs", scraper.last_diagnostic.message)
 
-    @patch("scrapers.virtusa.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_disabled_via_constructor_skips_http_and_marks_skipped(self, mock_session_cls):
         scraper = VirtusaScraper(enabled=False)
         jobs = scraper.scrape()
@@ -42,7 +42,7 @@ class TestVirtusaScraper(unittest.TestCase):
         self.assertFalse(scraper.last_diagnostic.is_degraded)
         self.assertIn("LinkedIn, Rooster, TopJobs, XpressJobs", scraper.last_diagnostic.message)
 
-    @patch("scrapers.virtusa.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_disabled_via_env_var_skips_http_and_marks_skipped(self, mock_session_cls):
         with patch.dict(os.environ, {"ENABLE_VIRTUSA_SCRAPER": "false"}, clear=False):
             scraper = VirtusaScraper()
@@ -53,7 +53,7 @@ class TestVirtusaScraper(unittest.TestCase):
         self.assertEqual(scraper.last_diagnostic.status, STATUS_SKIPPED)
         self.assertFalse(scraper.last_diagnostic.is_degraded)
 
-    @patch("scrapers.virtusa.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_widgets_api_sri_lanka_filtering_pagination_and_detail_evaluation(self, mock_session_cls):
         warm_resp = MagicMock(status_code=200, headers={}, text="<html><body>Virtusa Careers</body></html>")
 
@@ -137,8 +137,12 @@ class TestVirtusaScraper(unittest.TestCase):
         jobs = scraper.scrape()
 
         self.assertEqual(mock_session.post.call_count, 2)
-        # Verify Sri Lanka facet payload
-        sent_payload = mock_session.post.call_args_list[0].kwargs["json"]
+        # Verify Sri Lanka facet payload, widgets URL, and Origin header (no path component)
+        first_post_args = mock_session.post.call_args_list[0].args
+        first_post_kwargs = mock_session.post.call_args_list[0].kwargs
+        self.assertEqual(first_post_args[0], "https://www.virtusa.com/careers/job-search/widgets")
+        self.assertEqual(first_post_kwargs["headers"]["Origin"], "https://www.virtusa.com")
+        sent_payload = first_post_kwargs["json"]
         self.assertEqual(sent_payload["ddoKey"], "refineSearch")
         self.assertEqual(sent_payload["selected_fields"], {"country": ["Sri Lanka"]})
 
@@ -147,18 +151,18 @@ class TestVirtusaScraper(unittest.TestCase):
         self.assertEqual(jobs[0].title, "Software Engineering Intern (Colombo)")
         self.assertEqual(jobs[0].company, "Virtusa")
         self.assertEqual(jobs[0].source, "Virtusa")
-        self.assertEqual(jobs[0].url, "https://mycareer.virtusa.com/global/en/job/VIRT101")
+        self.assertEqual(jobs[0].url, "https://www.virtusa.com/careers/job-search/global/en/job/VIRT101")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
 
         self.assertEqual(jobs[1].title, "Associate Software Engineer (Colombo)")
-        self.assertEqual(jobs[1].url, "https://mycareer.virtusa.com/global/en/job/VIRT102")
+        self.assertEqual(jobs[1].url, "https://www.virtusa.com/careers/job-search/global/en/job/VIRT102")
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
         # Only VIRT102 required a detail fetch (VIRT103 was already rejected via inline 4+ yrs teaser)
         self.assertEqual(scraper.last_diagnostic.detail_fetches_used, 1)
         self.assertEqual(scraper.last_diagnostic.status, STATUS_OK)
 
-    @patch("scrapers.virtusa.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_widgets_api_zero_sri_lanka_jobs_marks_empty_confirmed(self, mock_session_cls):
         warm_resp = MagicMock(status_code=200, headers={}, text="<html><body>Virtusa Careers</body></html>")
         empty_resp = MagicMock(status_code=200, headers={})
@@ -178,7 +182,7 @@ class TestVirtusaScraper(unittest.TestCase):
         self.assertEqual(scraper.last_diagnostic.status, STATUS_EMPTY_CONFIRMED)
         self.assertFalse(scraper.last_diagnostic.is_degraded)
 
-    @patch("scrapers.virtusa.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_html_phapp_ddo_fallback_when_widgets_endpoint_fails(self, mock_session_cls):
         ddo_payload = {
             "eagerLoadRefineSearch": {
@@ -207,7 +211,7 @@ class TestVirtusaScraper(unittest.TestCase):
         )
         warm_resp = MagicMock(status_code=200, headers={}, text=warm_html)
         widgets_500 = MagicMock(status_code=500, headers={}, text="Internal Server Error")
-        widgets_500.raise_for_status.side_effect = requests.HTTPError("500", response=widgets_500)
+        widgets_500.raise_for_status.side_effect = http_client.HTTPError("500", response=widgets_500)
 
         mock_session = MagicMock()
         mock_session.get.return_value = warm_resp
@@ -219,11 +223,11 @@ class TestVirtusaScraper(unittest.TestCase):
 
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0].title, "Trainee Data Engineer (Colombo)")
-        self.assertEqual(jobs[0].url, "https://mycareer.virtusa.com/global/en/job/VIRT201")
+        self.assertEqual(jobs[0].url, "https://www.virtusa.com/careers/job-search/global/en/job/VIRT201")
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_INTERNSHIP)
         self.assertEqual(scraper.last_diagnostic.status, STATUS_OK)
 
-    @patch("scrapers.virtusa.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_html_json_ld_fallback_extracts_sri_lanka_jobs(self, mock_session_cls):
         ld_data = [
             {
@@ -254,9 +258,9 @@ class TestVirtusaScraper(unittest.TestCase):
 
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0].title, "QA Automation Intern (Colombo)")
-        self.assertEqual(jobs[0].url, "https://mycareer.virtusa.com/global/en/job/VIRT301")
+        self.assertEqual(jobs[0].url, "https://www.virtusa.com/careers/job-search/global/en/job/VIRT301")
 
-    @patch("scrapers.virtusa.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_warmup_403_fast_fails_blocked_without_calling_widgets(self, mock_session_cls):
         resp_403 = MagicMock(status_code=403, headers={}, text="<html><title>Access Denied</title></html>")
         mock_session = MagicMock()
@@ -274,7 +278,7 @@ class TestVirtusaScraper(unittest.TestCase):
         self.assertIn("ENABLE_VIRTUSA_SCRAPER=false", scraper.last_diagnostic.message)
         self.assertIn("LinkedIn, Rooster, TopJobs, XpressJobs", scraper.last_diagnostic.message)
 
-    @patch("scrapers.virtusa.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_widgets_cloudflare_challenge_fast_fails_blocked(self, mock_session_cls):
         warm_resp = MagicMock(status_code=200, headers={}, text="<html><body>OK</body></html>")
         cf_resp = MagicMock(status_code=429, headers={"Cf-Mitigated": "challenge"}, text="Just a moment...")
@@ -291,7 +295,7 @@ class TestVirtusaScraper(unittest.TestCase):
         mock_session.post.assert_called_once()
         self.assertEqual(scraper.last_diagnostic.status, STATUS_BLOCKED)
 
-    @patch("scrapers.virtusa.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_detail_403_stops_further_detail_fetches_and_uses_inline_fallback(self, mock_session_cls):
         warm_resp = MagicMock(status_code=200, headers={}, text="<html><body>OK</body></html>")
         widgets_resp = MagicMock(status_code=200, headers={})
@@ -334,11 +338,11 @@ class TestVirtusaScraper(unittest.TestCase):
         self.assertEqual(jobs[0].alert_type, ALERT_TYPE_ENTRY_LEVEL)
         self.assertEqual(jobs[1].alert_type, ALERT_TYPE_ENTRY_LEVEL)
 
-    @patch("scrapers.virtusa.requests.Session")
+    @patch("scrapers.http_client.create_session")
     def test_network_error_isolated_and_returns_empty(self, mock_session_cls):
         mock_session = MagicMock()
-        mock_session.get.side_effect = requests.RequestException("DNS timeout")
-        mock_session.post.side_effect = requests.RequestException("DNS timeout")
+        mock_session.get.side_effect = http_client.RequestException("DNS timeout")
+        mock_session.post.side_effect = http_client.RequestException("DNS timeout")
         mock_session_cls.return_value = mock_session
 
         scraper = VirtusaScraper(enabled=True)

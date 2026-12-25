@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch, MagicMock
-import requests
 
+from scrapers import http_client
 from scrapers.mas import MasScraper
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
 
@@ -12,7 +12,7 @@ class TestMasScraper(unittest.TestCase):
     def setUp(self):
         self.scraper = MasScraper()
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_successful_filtering(self, mock_get):
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -53,7 +53,7 @@ class TestMasScraper(unittest.TestCase):
         self.assertEqual(jobs[0].source, "MAS Holdings")
         self.assertTrue(len(jobs[0].job_id) == 32)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_pagination(self, mock_get):
         # Page 1: 1 relevant job, total count 2, limit 1
         page1 = {
@@ -102,7 +102,7 @@ class TestMasScraper(unittest.TestCase):
         self.assertEqual(jobs[1].title, "Software Engineering Intern")
         self.assertEqual(mock_get.call_count, 2)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_deduplication(self, mock_get):
         mock_response = MagicMock(status_code=200)
         mock_response.json.return_value = {
@@ -129,7 +129,7 @@ class TestMasScraper(unittest.TestCase):
         jobs = self.scraper.scrape()
         self.assertEqual(len(jobs), 1)
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_company_fallbacks(self, mock_get):
         mock_response = MagicMock(status_code=200)
         mock_response.json.return_value = {
@@ -169,13 +169,13 @@ class TestMasScraper(unittest.TestCase):
         self.assertEqual(jobs[1].company, "MAS Active")
         self.assertEqual(jobs[2].company, "MAS Holdings")
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_handles_network_error(self, mock_get):
-        mock_get.side_effect = requests.RequestException("Connection timeout")
+        mock_get.side_effect = http_client.RequestException("Connection timeout")
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_handles_invalid_json(self, mock_get):
         mock_response = MagicMock(status_code=200)
         mock_response.json.side_effect = ValueError("Invalid JSON")
@@ -184,7 +184,7 @@ class TestMasScraper(unittest.TestCase):
         jobs = self.scraper.scrape()
         self.assertEqual(jobs, [])
 
-    @patch("requests.get")
+    @patch("scrapers.http_client.get")
     def test_scrape_early_career_eligibility_and_internship_precedence(self, mock_get):
         mock_response = MagicMock(status_code=200)
         mock_response.json.return_value = {
