@@ -19,6 +19,7 @@ DISCORD_REPORT_MODE = (os.getenv("DISCORD_REPORT_MODE", "always") or "").strip()
 # Matching strictness, portal toggles, and HTTP browser impersonation
 STRICT_ROLE_MATCH = os.getenv("STRICT_ROLE_MATCH", "true").lower() == "true"
 ENABLE_VIRTUSA_SCRAPER = os.getenv("ENABLE_VIRTUSA_SCRAPER", "false").strip().lower() in ("1", "true", "yes")
+ENABLE_TOPJOBS_ITT = os.getenv("ENABLE_TOPJOBS_ITT", "false").strip().lower() in ("1", "true", "yes")
 SCRAPER_IMPERSONATE = (os.getenv("SCRAPER_IMPERSONATE", "chrome") or "").strip() or "chrome"
 
 # Logging and detail-fetch limits
