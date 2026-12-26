@@ -116,6 +116,70 @@ jobs:
             echo "IPv6 curl exit code: $?"
           fi
 
+      - name: Log runner egress telemetry
+        run: |
+          set +e
+          EGRESS_JSON=""
+          if EGRESS_JSON=$(curl -fsS --connect-timeout 3 --max-time 5 https://ipinfo.io/json 2>/dev/null); then
+            :
+          else
+            EGRESS_JSON=""
+          fi
+          EGRESS_JSON="$EGRESS_JSON" python3 - <<'PY'
+          import json
+          import os
+
+          FIELDS = (
+              ("ip", "RUNNER_EGRESS_IP"),
+              ("city", "RUNNER_EGRESS_CITY"),
+              ("region", "RUNNER_EGRESS_REGION"),
+              ("country", "RUNNER_EGRESS_COUNTRY"),
+              ("org", "RUNNER_EGRESS_ORG"),
+          )
+
+          def _clean(val):
+              if val is None or isinstance(val, (dict, list, bool)):
+                  return "unknown"
+              text = " ".join(str(val).split())
+              return text[:120] if text else "unknown"
+
+          raw = os.environ.get("EGRESS_JSON", "")
+          values = {env_key: "unknown" for _, env_key in FIELDS}
+          ok = False
+          if raw.strip():
+              try:
+                  parsed = json.loads(raw)
+                  if isinstance(parsed, dict):
+                      for json_key, env_key in FIELDS:
+                          values[env_key] = _clean(parsed.get(json_key))
+                      ok = any(v != "unknown" for v in values.values())
+              except Exception:
+                  ok = False
+
+          if not ok:
+              print("::warning::CI egress lookup failed or timed out; continuing scrape.")
+
+          print(
+              "CI Runner Egress: "
+              f"ip={values['RUNNER_EGRESS_IP']} "
+              f"city={values['RUNNER_EGRESS_CITY']} "
+              f"region={values['RUNNER_EGRESS_REGION']} "
+              f"country={values['RUNNER_EGRESS_COUNTRY']} "
+              f"org={values['RUNNER_EGRESS_ORG']}"
+          )
+
+          github_env = os.environ.get("GITHUB_ENV", "")
+          if github_env:
+              try:
+                  with open(github_env, "a", encoding="utf-8") as fh:
+                      for _, env_key in FIELDS:
+                          safe_val = values[env_key].replace("\r", " ").replace("\n", " ")
+                          fh.write(f"{env_key}={safe_val}\n")
+              except Exception as exc:
+                  print(f"::warning::Failed to export runner egress env vars: {exc}")
+          PY
+          exit 0
+
       - name: Run scraper
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}

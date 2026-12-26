@@ -54,7 +54,7 @@ class HnbScraper(BaseScraper):
                 )
                 response = http_client.get(url, headers=headers, timeout=20)
                 diag.http_status = response.status_code
-                response.raise_for_status()
+                self.raise_for_status(response, url=url)
                 any_success = True
                 data = response.json()
 

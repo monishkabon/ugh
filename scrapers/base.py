@@ -1,9 +1,13 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import json
 import logging
+import os
 import random
+import re
 import time
+import urllib.parse
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -12,6 +16,7 @@ from bs4 import BeautifulSoup
 from config.settings import DEFAULT_HEADERS, DEFAULT_MAX_DETAIL_FETCHES as SETTINGS_MAX_DETAIL_FETCHES
 from models.job import ALERT_TYPE_ENTRY_LEVEL, Job
 from scrapers import http_client
+from utils.logging_config import redact_text
 from utils.matcher import (
     classify_job_alert_type,
     classify_job_with_basis,
@@ -43,6 +48,317 @@ DEGRADED_STATUSES = frozenset({
     STATUS_API_ERROR,
     STATUS_NETWORK_ERROR,
 })
+
+HTTP_403_BODY_PREVIEW_LIMIT = 300
+
+RUNNER_EGRESS_ENV_VARS: Tuple[Tuple[str, str], ...] = (
+    ("ip", "RUNNER_EGRESS_IP"),
+    ("country", "RUNNER_EGRESS_COUNTRY"),
+    ("region", "RUNNER_EGRESS_REGION"),
+    ("city", "RUNNER_EGRESS_CITY"),
+    ("org", "RUNNER_EGRESS_ORG"),
+)
+
+SENSITIVE_HEADER_NAMES = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+})
+
+SENSITIVE_HEADER_SUBSTRINGS: Tuple[str, ...] = (
+    "authorization",
+    "cookie",
+    "token",
+    "secret",
+    "password",
+    "apikey",
+    "api-key",
+    "credential",
+)
+
+SENSITIVE_QUERY_KEYS = frozenset({
+    "key",
+    "pass",
+    "pwd",
+    "sig",
+    "auth",
+    "token",
+    "secret",
+    "password",
+    "cookie",
+    "session",
+    "email",
+    "signature",
+    "apikey",
+    "api_key",
+    "api-key",
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "credential",
+    "credentials",
+})
+
+SENSITIVE_QUERY_SUBSTRINGS: Tuple[str, ...] = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "apikey",
+    "api_key",
+    "api-key",
+    "auth",
+    "cookie",
+    "session",
+    "signature",
+    "credential",
+    "email",
+)
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _sanitize_inline_text(value: Any) -> str:
+    """Convert value to single-line text with non-printable control chars escaped."""
+    text = str(value)
+    escaped = _CONTROL_CHAR_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", text)
+    return " ".join(escaped.split())
+
+
+def _is_sensitive_header(name: str) -> bool:
+    lower = name.strip().lower()
+    return lower in SENSITIVE_HEADER_NAMES or any(
+        part in lower for part in SENSITIVE_HEADER_SUBSTRINGS
+    )
+
+
+def _is_sensitive_query_key(name: str) -> bool:
+    lower = name.strip().lower()
+    return (
+        lower in SENSITIVE_QUERY_KEYS
+        or lower.endswith("_key")
+        or lower.endswith("-key")
+        or any(part in lower for part in SENSITIVE_QUERY_SUBSTRINGS)
+    )
+
+
+def _sanitize_url_for_log(url: Any) -> str:
+    """Strip userinfo and redact sensitive query parameter values and secrets in a URL."""
+    if not isinstance(url, str) or not url.strip():
+        return "unknown"
+    raw = _sanitize_inline_text(url)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        netloc = parsed.netloc
+        if "@" in netloc:
+            _, host_part = netloc.rsplit("@", 1)
+            netloc = f"[REDACTED]@{host_part}"
+        query = parsed.query
+        if query:
+            pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+            rebuilt_parts: List[str] = []
+            for k, v in pairs:
+                enc_k = urllib.parse.quote_plus(k)
+                if _is_sensitive_query_key(k):
+                    rebuilt_parts.append(f"{enc_k}=[REDACTED]")
+                else:
+                    rebuilt_parts.append(f"{enc_k}={urllib.parse.quote_plus(v)}")
+            query = "&".join(rebuilt_parts)
+        rebuilt = urllib.parse.urlunsplit(
+            (parsed.scheme, netloc, parsed.path, query, parsed.fragment)
+        )
+        return redact_text(rebuilt)
+    except Exception:
+        return redact_text(raw)
+
+
+def _iter_header_pairs(headers: Any) -> Optional[List[Tuple[Any, Any]]]:
+    """Safely extract (key, value) pairs from a response headers object."""
+    if headers is None:
+        return []
+    try:
+        if isinstance(headers, dict):
+            return list(headers.items())
+        if isinstance(headers, (list, tuple)):
+            pairs: List[Tuple[Any, Any]] = []
+            for entry in headers:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                    return None
+                pairs.append((entry[0], entry[1]))
+            return pairs
+        items_fn = getattr(headers, "items", None)
+        if callable(items_fn):
+            raw_items = list(items_fn())
+            pairs = []
+            for entry in raw_items:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                    return None
+                pairs.append((entry[0], entry[1]))
+            return pairs
+    except Exception:
+        return None
+    return None
+
+
+def _extract_server_header(headers: Any) -> str:
+    """Extract normalized Server header value case-insensitively, defaulting to 'missing'."""
+    pairs = _iter_header_pairs(headers)
+    if not pairs:
+        return "missing"
+    for key, val in pairs:
+        try:
+            if str(key).strip().lower() == "server":
+                if val is None:
+                    return "missing"
+                cleaned = redact_text(_sanitize_inline_text(val))
+                return cleaned if cleaned else "missing"
+        except Exception:
+            continue
+    return "missing"
+
+
+def classify_403_server(server_header: Any) -> str:
+    """Classify an HTTP 403 Server header into aws_elb_waf, origin_nginx, or other."""
+    if not isinstance(server_header, str):
+        return "other"
+    lower = server_header.strip().lower()
+    if not lower or lower == "missing":
+        return "other"
+    if "awselb" in lower:
+        return "aws_elb_waf"
+    if "nginx" in lower:
+        return "origin_nginx"
+    return "other"
+
+
+def _serialize_headers_for_log(headers: Any) -> str:
+    """Serialize response headers as JSON with sensitive values and secrets redacted."""
+    pairs = _iter_header_pairs(headers)
+    if pairs is None:
+        return "<unreadable>"
+    sanitized: Dict[str, Any] = {}
+    for key, val in pairs:
+        try:
+            key_str = _sanitize_inline_text(key) or "<empty>"
+            if _is_sensitive_header(key_str):
+                val_str = "[REDACTED]"
+            else:
+                val_str = redact_text(_sanitize_inline_text("" if val is None else val))
+            if key_str in sanitized:
+                existing = sanitized[key_str]
+                if isinstance(existing, list):
+                    existing.append(val_str)
+                else:
+                    sanitized[key_str] = [existing, val_str]
+            else:
+                sanitized[key_str] = val_str
+        except Exception:
+            continue
+    return json.dumps(sanitized, ensure_ascii=True)
+
+
+def _extract_body_preview(
+    response: Any,
+    max_chars: int = HTTP_403_BODY_PREVIEW_LIMIT,
+) -> Tuple[str, int, bool]:
+    """Safely extract, normalize, redact, and bound a response body preview."""
+    decoded: Optional[str] = None
+    try:
+        raw_text = getattr(response, "text", None)
+        if isinstance(raw_text, str):
+            decoded = raw_text
+    except Exception:
+        decoded = None
+
+    if decoded is None:
+        try:
+            raw_content = getattr(response, "content", None)
+            if isinstance(raw_content, (bytes, bytearray)):
+                decoded = bytes(raw_content).decode("utf-8", errors="replace")
+            elif isinstance(raw_content, str):
+                decoded = raw_content
+            else:
+                decoded = ""
+        except Exception:
+            decoded = ""
+
+    normalized = redact_text(_sanitize_inline_text(decoded))
+    body_len = len(normalized)
+    if body_len == 0:
+        return "<empty>", 0, False
+
+    limit = max(0, int(max_chars))
+    truncated = body_len > limit
+    return normalized[:limit], body_len, truncated
+
+
+def _get_runner_egress_context() -> str:
+    """Build formatted CI runner egress metadata string from RUNNER_EGRESS_* env vars."""
+    parts: List[Tuple[str, str]] = []
+    has_known = False
+    for label, env_key in RUNNER_EGRESS_ENV_VARS:
+        raw = os.getenv(env_key, "")
+        cleaned = redact_text(_sanitize_inline_text(raw)) if isinstance(raw, str) else ""
+        if not cleaned or cleaned.lower() == "unknown":
+            parts.append((label, "unknown"))
+        else:
+            has_known = True
+            parts.append((label, cleaned))
+    if not has_known:
+        return "unknown"
+    return " ".join(f"{label}={val}" for label, val in parts)
+
+
+def log_http_403_diagnostic(
+    source: str,
+    response: Any,
+    url: Optional[str] = None,
+    target_logger: Optional[logging.Logger] = None,
+) -> Optional[str]:
+    """Emit a warning-level diagnostic record for HTTP 403 responses without raising."""
+    try:
+        status = getattr(response, "status_code", None)
+        if not isinstance(status, int) or isinstance(status, bool) or status != 403:
+            return None
+
+        source_label = redact_text(_sanitize_inline_text(source)) if source else "unknown"
+        if not source_label:
+            source_label = "unknown"
+
+        target_url = url
+        if not isinstance(target_url, str) or not target_url.strip():
+            resp_url = getattr(response, "url", None)
+            target_url = resp_url if isinstance(resp_url, str) and resp_url.strip() else "unknown"
+        sanitized_url = _sanitize_url_for_log(target_url)
+
+        headers = getattr(response, "headers", None)
+        server_header = _extract_server_header(headers)
+        classification = classify_403_server(server_header)
+        serialized_headers = _serialize_headers_for_log(headers)
+        body_preview, body_len, body_truncated = _extract_body_preview(
+            response, max_chars=HTTP_403_BODY_PREVIEW_LIMIT
+        )
+        egress_context = _get_runner_egress_context()
+
+        message = (
+            f"HTTP 403 diagnostic | source={source_label} | class={classification} | "
+            f"server={server_header} | url={sanitized_url} | egress={egress_context} | "
+            f"headers={serialized_headers} | body_len={body_len} | "
+            f"body_truncated={'true' if body_truncated else 'false'} | "
+            f"body_preview={body_preview}"
+        )
+        message = redact_text(message)
+        (target_logger or logger).warning(message)
+        return message
+    except Exception:
+        return None
 
 
 @dataclass
@@ -318,6 +634,16 @@ class BaseScraper(ABC):
         cf_mitigated = headers.get("Cf-Mitigated")
         return isinstance(cf_mitigated, str) and cf_mitigated.strip().lower() == "challenge"
 
+    def raise_for_status(self, response: Any, url: Optional[str] = None) -> None:
+        """Log HTTP 403 diagnostic context before delegating to response.raise_for_status()."""
+        log_http_403_diagnostic(
+            source=self.name,
+            response=response,
+            url=url,
+            target_logger=self.logger,
+        )
+        response.raise_for_status()
+
     def fetch_detail_text(
         self,
         url: str,
@@ -338,6 +664,7 @@ class BaseScraper(ABC):
         )
 
         for attempt in range(max_429_retries + 1):
+            logged_403 = False
             try:
                 response = (
                     session.get(url, headers=req_headers, timeout=timeout)
@@ -376,6 +703,14 @@ class BaseScraper(ABC):
                     continue
 
                 if status_code >= 400:
+                    if status_code == 403:
+                        log_http_403_diagnostic(
+                            source=self.name,
+                            response=response,
+                            url=url,
+                            target_logger=self.logger,
+                        )
+                        logged_403 = True
                     self.logger.warning(
                         f"{self.name} detail request returned HTTP {status_code} for {url}"
                     )
@@ -393,6 +728,13 @@ class BaseScraper(ABC):
             except Exception as exc:
                 resp = getattr(exc, "response", None)
                 exc_status = getattr(resp, "status_code", None)
+                if exc_status == 403 and not logged_403:
+                    log_http_403_diagnostic(
+                        source=self.name,
+                        response=resp,
+                        url=url,
+                        target_logger=self.logger,
+                    )
                 if exc_status == 429:
                     self._last_detail_http_status = 429
                     self.last_diagnostic.record_detail_429()

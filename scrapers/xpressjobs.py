@@ -91,7 +91,7 @@ class XpressJobsScraper(BaseScraper):
         try:
             response = http_client.get(url, headers=headers, timeout=25)
             diag.http_status = response.status_code
-            response.raise_for_status()
+            self.raise_for_status(response, url=url)
             data = response.json()
 
             if not isinstance(data, list):
