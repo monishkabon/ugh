@@ -171,7 +171,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         def fake_get(url, *args, **kwargs):
             if "FA=SDQ" in url:
                 return cat1_resp
-            if "FA=INK" in url:
+            if "FA=HNS" in url:
                 return cat2_resp
             if "jc=1001" in url:
                 return detail_ok
@@ -347,7 +347,7 @@ class TestEarlyCareerScrapers(unittest.TestCase):
         def fake_get(url, *args, **kwargs):
             if "FA=SDQ" in url:
                 return MagicMock(status_code=200, text=cat1_html)
-            if "FA=INK" in url:
+            if "FA=HNS" in url:
                 return MagicMock(status_code=200, text=empty_html)
             if "jc=9999" in url:
                 return MagicMock(

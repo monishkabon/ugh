@@ -61,6 +61,40 @@ class TestJobModel(unittest.TestCase):
                 alert_type="executive",
             )
 
+    def test_optional_topjobs_metadata_omitted_when_none_and_included_when_set(self):
+        plain_job = Job(
+            title="Software Engineering Intern",
+            company="Acme",
+            url="https://example.com/jobs/4",
+            source="Acme",
+        )
+        plain_dict = plain_job.to_dict()
+        self.assertEqual(
+            set(plain_dict.keys()),
+            {"title", "company", "url", "source", "job_id", "alert_type", "match_basis"},
+        )
+        self.assertIsNone(plain_job.source_fa)
+        self.assertIsNone(plain_job.detail_mode)
+        self.assertIsNone(plain_job.advert_image_url)
+
+        topjobs_job = Job(
+            title="Software Engineering Intern",
+            company="Acme",
+            url="https://example.com/jobs/4",
+            source="TopJobs",
+            source_fa="SDQ,HNS",
+            detail_mode="image_only",
+            advert_image_url="https://www.topjobs.lk/employer/advert/123.jpg",
+        )
+        self.assertEqual(topjobs_job.job_id, plain_job.job_id)
+        topjobs_dict = topjobs_job.to_dict()
+        self.assertEqual(topjobs_dict["source_fa"], "SDQ,HNS")
+        self.assertEqual(topjobs_dict["detail_mode"], "image_only")
+        self.assertEqual(
+            topjobs_dict["advert_image_url"],
+            "https://www.topjobs.lk/employer/advert/123.jpg",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

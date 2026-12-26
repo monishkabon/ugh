@@ -353,6 +353,108 @@ class TestMatcher(unittest.TestCase):
         self.assertTrue(is_relevant_job("AI Intern"))
         self.assertFalse(matches_non_target_domain("Operations & IT Support Intern"))
 
+    def test_normalize_match_text_preserves_tech_tokens_and_cleans_delimiters(self):
+        from utils.matcher import normalize_match_text
+
+        self.assertEqual(
+            normalize_match_text("Intern ? RPA Development [Robotic Process Automation (RPA)] (1)"),
+            "intern rpa development robotic process automation rpa 1",
+        )
+        self.assertEqual(
+            normalize_match_text("UI | UX &amp; Designer &ndash; Intern (Male)"),
+            "ui ux designer intern male",
+        )
+        self.assertEqual(
+            normalize_match_text("C++ / C# & .NET + Node.js / Next.js | ASP.NET (CI/CD)"),
+            "c++ c# .net node.js next.js asp.net ci/cd",
+        )
+        # Idempotency check
+        sample = "Associate - ASP.NET / C# / Node.js &amp; CI/CD Engineer (2)"
+        once = normalize_match_text(sample)
+        self.assertEqual(normalize_match_text(once), once)
+        self.assertEqual(normalize_match_text(""), "")
+
+    def test_must_match_sri_lankan_it_regression_titles_and_uniform_ui_ux(self):
+        intern_must_match = [
+            "IT Intern | Assistant",
+            "Intern - Information Technology (Male)",
+            "IT Help Desk - Intern (2)",
+            "UI | UX Designer - Intern",
+            "Intern ? RPA Development [Robotic Process Automation (RPA)] (1)",
+            "UI/UX Designer Intern",
+            "UI - UX Intern",
+            "UX & UI Intern",
+            "System Support Intern",
+            "Systems Support Trainee",
+            "Desktop Support Intern",
+            "Helpdesk Intern",
+            "Infrastructure Intern",
+            "Sysadmin Trainee",
+        ]
+        for title in intern_must_match:
+            with self.subTest(title=title):
+                self.assertTrue(is_relevant_job(title))
+                self.assertEqual(classify_job_alert_type(title), ALERT_TYPE_INTERNSHIP)
+
+        # Associate - Network Support Engineer qualifies as entry-level
+        self.assertTrue(is_entry_level_job("Associate - Network Support Engineer"))
+        self.assertEqual(
+            classify_job_alert_type("Associate - Network Support Engineer"),
+            ALERT_TYPE_ENTRY_LEVEL,
+        )
+
+    def test_technical_symbol_preservation_matches_roles(self):
+        tech_symbol_titles = [
+            "C++ Developer Intern",
+            "Intern - C# Developer",
+            ".NET Intern",
+            "Node.js Developer Intern",
+            "Next.js Trainee",
+            "ASP.NET Trainee",
+            "CI/CD Intern",
+            "Associate C++ Engineer",
+            "Junior C# / .NET Engineer",
+        ]
+        for title in tech_symbol_titles:
+            with self.subTest(title=title):
+                self.assertIsNotNone(classify_job_alert_type(title))
+
+    def test_must_reject_non_tech_titles(self):
+        must_reject = [
+            "Demi - Chef De Partie",
+            "Senior Waiter",
+            "Commi I - Baker",
+            "Assistant Sales Manager",
+            "Accounts Assistant Trainee",
+            "Brand Intern",
+            "Interior Draftsman | Trainee",
+        ]
+        for title in must_reject:
+            with self.subTest(title=title):
+                self.assertFalse(is_relevant_job(title))
+                self.assertFalse(is_entry_level_job(title))
+                self.assertIsNone(classify_job_alert_type(title))
+                self.assertTrue(matches_non_target_domain(title))
+
+    def test_word_boundary_prevents_short_token_false_positives(self):
+        from utils.matcher import find_matching_role
+
+        boundary_traps = [
+            "Corporate Relations Intern",
+            "Car Park Attendant",
+            "Building Trainee",
+            "Fluid Mechanics Intern",
+            "Hospitality Intern",
+            "Audit Trainee",
+            "Credit Intern",
+            "Senior Waiter",
+        ]
+        for title in boundary_traps:
+            with self.subTest(title=title):
+                self.assertIsNone(find_matching_role(title))
+                self.assertFalse(is_relevant_job(title))
+                self.assertIsNone(classify_job_alert_type(title))
+
 
 if __name__ == "__main__":
     unittest.main()
