@@ -1,5 +1,6 @@
 import hashlib
 from dataclasses import dataclass, field
+from typing import Optional
 
 
 ALERT_TYPE_INTERNSHIP = "internship"
@@ -17,6 +18,9 @@ class Job:
     job_id: str = field(default="")
     alert_type: str = field(default=ALERT_TYPE_INTERNSHIP)
     match_basis: str = field(default="")
+    source_fa: Optional[str] = field(default=None)
+    detail_mode: Optional[str] = field(default=None)
+    advert_image_url: Optional[str] = field(default=None)
 
     def __post_init__(self):
         if not self.alert_type:
@@ -35,7 +39,7 @@ class Job:
 
     def to_dict(self) -> dict:
         """Serialize job to dictionary."""
-        return {
+        data = {
             "title": self.title,
             "company": self.company,
             "url": self.url,
@@ -44,3 +48,10 @@ class Job:
             "alert_type": self.alert_type,
             "match_basis": self.match_basis,
         }
+        if self.source_fa is not None:
+            data["source_fa"] = self.source_fa
+        if self.detail_mode is not None:
+            data["detail_mode"] = self.detail_mode
+        if self.advert_image_url is not None:
+            data["advert_image_url"] = self.advert_image_url
+        return data

@@ -1,5 +1,6 @@
+import html
 import re
-from typing import Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 from config.settings import STRICT_ROLE_MATCH
 from config.keywords import (
@@ -15,35 +16,83 @@ from config.keywords import (
 )
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP
 
-# Precompile internship keywords with word boundaries
-_INTERN_PATTERN = re.compile(
-    r"\b(?:" + "|".join(re.escape(k) for k in INTERN_KEYWORDS) + r")\b",
-    re.IGNORECASE,
+# Longest-first placeholder protection for technical tokens containing punctuation
+_TECH_TOKEN_PROTECTIONS = (
+    (re.compile(r"(?<![a-z0-9])asp\.net(?![a-z0-9])"), "xtechxaspnetx", "asp.net"),
+    (re.compile(r"(?<![a-z0-9])\.net(?![a-z0-9])"), "xtechxdotnetx", ".net"),
+    (re.compile(r"(?<![a-z0-9])node\.js(?![a-z0-9])"), "xtechxnodejsx", "node.js"),
+    (re.compile(r"(?<![a-z0-9])next\.js(?![a-z0-9])"), "xtechxnextjsx", "next.js"),
+    (re.compile(r"(?<![a-z0-9])c\+\+(?![a-z0-9+])"), "xtechxcppx", "c++"),
+    (re.compile(r"(?<![a-z0-9])c#(?![a-z0-9])"), "xtechxcsharpx", "c#"),
+    (re.compile(r"(?<![a-z0-9])ci\s*/\s*cd(?![a-z0-9])"), "xtechxcicdx", "ci/cd"),
 )
+_DELIMITER_ARTIFACT_RE = re.compile(r"[|/\\\-–—_&+\[\]()?]+")
+_MULTI_WHITESPACE_RE = re.compile(r"\s+")
 
-# Separate single-word and multi-word role keywords
-_SINGLE_WORD_ROLES = [k for k in ROLE_KEYWORDS if len(k.split()) == 1]
-_MULTI_WORD_ROLES = [k.lower() for k in ROLE_KEYWORDS if len(k.split()) > 1]
 
-# Precompile single-word role pattern with word boundaries; guard 'it' against 'non-it'
-_SINGLE_WORD_ROLE_PARTS = [
-    r"(?<!non-)(?<!non\s)it" if k.lower() == "it" else re.escape(k)
-    for k in _SINGLE_WORD_ROLES
-]
-_SINGLE_WORD_ROLE_PATTERN = re.compile(
-    r"\b(?:" + "|".join(_SINGLE_WORD_ROLE_PARTS) + r")\b",
-    re.IGNORECASE,
-)
+def normalize_match_text(text: str) -> str:
+    """
+    Deterministically normalize title/detail text before keyword matching:
+    1. Decode HTML entities and case-fold to lowercase.
+    2. Preserve technical tokens with punctuation (c++, c#, .net, node.js, next.js, asp.net, ci/cd).
+    3. Replace delimiter and encoding artifacts (|, /, \\, -, –, —, _, &, +, [], (), ?) with spaces.
+    4. Restore preserved technical tokens and collapse consecutive whitespace.
+    """
+    if not text or not isinstance(text, str):
+        return ""
+    normalized = html.unescape(text).lower()
+    for pattern, placeholder, _ in _TECH_TOKEN_PROTECTIONS:
+        normalized = pattern.sub(placeholder, normalized)
+    normalized = _DELIMITER_ARTIFACT_RE.sub(" ", normalized)
+    for _, placeholder, canonical in _TECH_TOKEN_PROTECTIONS:
+        normalized = normalized.replace(placeholder, canonical)
+    return _MULTI_WHITESPACE_RE.sub(" ", normalized).strip()
+
+
+def _dedupe_normalized(terms: Iterable[str]) -> List[str]:
+    seen = set()
+    ordered: List[str] = []
+    for raw in terms:
+        norm = normalize_match_text(raw)
+        if norm and norm not in seen:
+            seen.add(norm)
+            ordered.append(norm)
+    return ordered
+
 
 def _phrase_to_bounded_regex(phrase: str) -> str:
     escaped = re.escape(phrase)
-    lead = r"(?<!non-)(?<!non\s)(?<![a-z0-9])" if phrase.startswith("it ") else r"(?<![a-z0-9])"
+    lead = (
+        r"(?<!non )(?<![a-z0-9])"
+        if (phrase == "it" or phrase.startswith("it "))
+        else r"(?<![a-z0-9])"
+    )
+    trail = r"(?![a-z0-9+])" if phrase.endswith("+") else r"(?![a-z0-9])"
     if phrase.endswith(" develop"):
-        return rf"{lead}{escaped}(?:er|ers|ment|ing)?(?![a-z0-9])"
+        return rf"{lead}{escaped}(?:er|ers|ment|ing)?{trail}"
     if phrase.endswith(" admin"):
-        return rf"{lead}{escaped}(?:istrator|istrators|istration|s)?(?![a-z0-9])"
-    return rf"{lead}{escaped}(?![a-z0-9])"
+        return rf"{lead}{escaped}(?:istrator|istrators|istration|s)?{trail}"
+    return rf"{lead}{escaped}{trail}"
 
+
+# Precompile internship keywords with strict token boundaries on normalized text
+_NORMALIZED_INTERN_KEYWORDS = _dedupe_normalized(INTERN_KEYWORDS)
+_INTERN_PATTERN = re.compile(
+    r"(?<![a-z0-9])(?:" + "|".join(re.escape(k) for k in _NORMALIZED_INTERN_KEYWORDS) + r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+# Separate normalized single-word and multi-word role keywords
+_NORMALIZED_ROLE_KEYWORDS = _dedupe_normalized(ROLE_KEYWORDS)
+_SINGLE_WORD_ROLES = [k for k in _NORMALIZED_ROLE_KEYWORDS if len(k.split()) == 1]
+_MULTI_WORD_ROLES = [k for k in _NORMALIZED_ROLE_KEYWORDS if len(k.split()) > 1]
+
+# Precompile single-word role pattern with strict non-alphanumeric boundaries; guard 'it' against 'non it'
+_SINGLE_WORD_ROLE_PARTS = [_phrase_to_bounded_regex(k) for k in _SINGLE_WORD_ROLES]
+_SINGLE_WORD_ROLE_PATTERN = re.compile(
+    "|".join(_SINGLE_WORD_ROLE_PARTS),
+    re.IGNORECASE,
+)
 
 _MULTI_WORD_ROLE_PATTERNS = [
     (phrase, re.compile(_phrase_to_bounded_regex(phrase), re.IGNORECASE))
@@ -51,55 +100,51 @@ _MULTI_WORD_ROLE_PATTERNS = [
 ]
 
 # Core specific role terms capable of overriding soft business department words
+_NORMALIZED_GENERIC_ROLE_TOKENS = frozenset(_dedupe_normalized(GENERIC_TITLE_ROLE_TOKENS))
 _CORE_SINGLE_WORD_ROLES = [
-    k for k in _SINGLE_WORD_ROLES if k.lower() not in GENERIC_TITLE_ROLE_TOKENS
+    k for k in _SINGLE_WORD_ROLES if k not in _NORMALIZED_GENERIC_ROLE_TOKENS
 ]
 _CORE_MULTI_WORD_PATTERNS = [
     (phrase, re.compile(_phrase_to_bounded_regex(phrase), re.IGNORECASE))
     for phrase in _MULTI_WORD_ROLES
-    if phrase not in GENERIC_TITLE_ROLE_TOKENS
+    if phrase not in _NORMALIZED_GENERIC_ROLE_TOKENS
 ]
 _CORE_SINGLE_WORD_PATTERN = re.compile(
-    r"\b(?:" + "|".join(re.escape(k) for k in _CORE_SINGLE_WORD_ROLES) + r")\b",
+    "|".join(_phrase_to_bounded_regex(k) for k in _CORE_SINGLE_WORD_ROLES),
     re.IGNORECASE,
 )
 
 # High-precision detail role patterns for vague-title internship descriptions
-_DETAIL_SINGLE_WORD_ROLES = [
-    k
-    for k in DETAIL_ROLE_KEYWORDS
-    if len(k.split()) == 1 and k.lower() not in DETAIL_ROLE_STOPWORDS
+_NORMALIZED_DETAIL_STOPWORDS = frozenset(_dedupe_normalized(DETAIL_ROLE_STOPWORDS))
+_NORMALIZED_DETAIL_ROLES = [
+    k for k in _dedupe_normalized(DETAIL_ROLE_KEYWORDS) if k not in _NORMALIZED_DETAIL_STOPWORDS
 ]
-_DETAIL_MULTI_WORD_ROLES = [
-    k.lower()
-    for k in DETAIL_ROLE_KEYWORDS
-    if len(k.split()) > 1 and k.lower() not in DETAIL_ROLE_STOPWORDS
-]
+_DETAIL_SINGLE_WORD_ROLES = [k for k in _NORMALIZED_DETAIL_ROLES if len(k.split()) == 1]
+_DETAIL_MULTI_WORD_ROLES = [k for k in _NORMALIZED_DETAIL_ROLES if len(k.split()) > 1]
 _DETAIL_SINGLE_WORD_ROLE_PATTERN = (
     re.compile(
-        r"\b(?:" + "|".join(re.escape(k) for k in _DETAIL_SINGLE_WORD_ROLES) + r")\b",
+        "|".join(_phrase_to_bounded_regex(k) for k in _DETAIL_SINGLE_WORD_ROLES),
         re.IGNORECASE,
     )
     if _DETAIL_SINGLE_WORD_ROLES
     else None
 )
 _DETAIL_MULTI_WORD_PATTERNS = [
-    (
-        phrase,
-        re.compile(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", re.IGNORECASE),
-    )
+    (phrase, re.compile(_phrase_to_bounded_regex(phrase), re.IGNORECASE))
     for phrase in _DETAIL_MULTI_WORD_ROLES
 ]
 
-# Non-target domain patterns
+# Non-target domain patterns (compiled on normalized forms)
+_NORMALIZED_HARD_NON_TARGET = _dedupe_normalized(HARD_NON_TARGET_DOMAIN_KEYWORDS)
 _HARD_NON_TARGET_PATTERN = re.compile(
     r"(?<![a-z0-9])(?:"
-    + "|".join(re.escape(k) for k in sorted(HARD_NON_TARGET_DOMAIN_KEYWORDS, key=len, reverse=True))
+    + "|".join(re.escape(k) for k in sorted(_NORMALIZED_HARD_NON_TARGET, key=len, reverse=True))
     + r")(?![a-z0-9])",
     re.IGNORECASE,
 )
+_HARD_NON_TARGET_SET = frozenset(_NORMALIZED_HARD_NON_TARGET)
 _SOFT_NON_TARGET_KEYWORDS = [
-    k for k in NON_TARGET_DOMAIN_KEYWORDS if k not in HARD_NON_TARGET_DOMAIN_KEYWORDS
+    k for k in _dedupe_normalized(NON_TARGET_DOMAIN_KEYWORDS) if k not in _HARD_NON_TARGET_SET
 ]
 _SOFT_NON_TARGET_PATTERN = re.compile(
     r"(?<![a-z0-9])(?:"
@@ -107,12 +152,12 @@ _SOFT_NON_TARGET_PATTERN = re.compile(
     + r")(?![a-z0-9])",
     re.IGNORECASE,
 )
-# Standalone non-technical 'operations' in title (excludes IT Operations, Security Operations, Cloud Operations, etc.)
+# Standalone non-technical 'operations' in normalized title (excludes IT/Security/Cloud/Dev/etc. Operations)
 _NON_TECH_OPERATIONS_RE = re.compile(
     r"(?<!\bit\s)(?<!\bsecurity\s)(?<!\bcloud\s)(?<!\bdev\s)(?<!\bml\s)(?<!\bai\s)"
     r"(?<!\bdata\s)(?<!\bnetwork\s)(?<!\bsystem\s)(?<!\bsystems\s)(?<!\bplatform\s)"
     r"(?<!\binfrastructure\s)(?<!\btech\s)(?<!\btechnical\s)(?<!\bcyber\s)(?<!\bsoc\s)(?<!\bnoc\s)"
-    r"\boperations\b(?!\s*(?:&|and)\s*it\b)",
+    r"\boperations\b(?!\s+(?:and\s+)?it\b)",
     re.IGNORECASE,
 )
 
@@ -121,8 +166,11 @@ _STRUCTURED_NON_TARGET_DEPT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NORMALIZED_EARLY_CAREER_KEYWORDS = _dedupe_normalized(EARLY_CAREER_KEYWORDS)
 _EARLY_CAREER_TITLE_PATTERN = re.compile(
-    r"\b(?:" + "|".join(re.escape(k) for k in EARLY_CAREER_KEYWORDS) + r")\b",
+    r"(?<![a-z0-9])(?:"
+    + "|".join(re.escape(k) for k in sorted(_NORMALIZED_EARLY_CAREER_KEYWORDS, key=len, reverse=True))
+    + r")(?![a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -141,8 +189,11 @@ _EARLY_CAREER_DETAIL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_NORMALIZED_SENIOR_KEYWORDS = _dedupe_normalized(SENIOR_MANAGERIAL_KEYWORDS)
 _SENIOR_MANAGERIAL_PATTERN = re.compile(
-    r"\b(?:" + "|".join(re.escape(k) for k in SENIOR_MANAGERIAL_KEYWORDS) + r")\b",
+    r"(?<![a-z0-9])(?:"
+    + "|".join(re.escape(k) for k in sorted(_NORMALIZED_SENIOR_KEYWORDS, key=len, reverse=True))
+    + r")(?![a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -336,54 +387,58 @@ def assess_experience_eligibility(text: str) -> Optional[bool]:
 def matches_internship(job_title: str) -> bool:
     """
     Check if a job title contains internship-related keywords.
-    Uses word-boundary matching to avoid false positives like 'internal', 'international'.
+    Uses normalized text and word-boundary matching to avoid false positives like 'internal', 'international'.
     """
-    if not job_title:
+    normalized = normalize_match_text(job_title)
+    if not normalized:
         return False
-    return bool(_INTERN_PATTERN.search(job_title))
+    return bool(_INTERN_PATTERN.search(normalized))
 
 
 def _has_core_title_role(job_title: str) -> bool:
     """True when a title explicitly names a specific target technical role (beyond bare 'IT' or 'Software')."""
-    if not job_title:
+    normalized = normalize_match_text(job_title)
+    if not normalized:
         return False
-    if _CORE_SINGLE_WORD_PATTERN.search(job_title):
+    if _CORE_SINGLE_WORD_PATTERN.search(normalized):
         return True
-    return any(pattern.search(job_title) for _, pattern in _CORE_MULTI_WORD_PATTERNS)
+    return any(pattern.search(normalized) for _, pattern in _CORE_MULTI_WORD_PATTERNS)
 
 
 def matches_non_target_domain(job_title: str) -> bool:
     """
     Return True when a job title explicitly belongs to an out-of-scope department/profession
     (e.g., HR, Finance, Accounting, Marketing, Sales, Business Development, Graphic Design,
-    Sourcing, Health & Safety, Apparel/Manufacturing, Clinical Coding, Non-IT) without a core
-    target technical role overriding a soft department label.
+    Sourcing, Health & Safety, Apparel/Manufacturing, Clinical Coding, Non-IT, Hospitality,
+    Branding, Interior Drafting) without a core target technical role overriding a soft department label.
     """
-    if not job_title or not isinstance(job_title, str):
+    normalized = normalize_match_text(job_title)
+    if not normalized:
         return False
-    if _HARD_NON_TARGET_PATTERN.search(job_title):
+    if _HARD_NON_TARGET_PATTERN.search(normalized):
         return True
     has_soft_non_target = bool(
-        _SOFT_NON_TARGET_PATTERN.search(job_title)
-        or _NON_TECH_OPERATIONS_RE.search(job_title)
+        _SOFT_NON_TARGET_PATTERN.search(normalized)
+        or _NON_TECH_OPERATIONS_RE.search(normalized)
     )
     if not has_soft_non_target:
         return False
-    return not _has_core_title_role(job_title)
+    return not _has_core_title_role(normalized)
 
 
 def find_matching_role(job_title: str) -> Optional[str]:
     """Return the matched target role keyword/phrase in a job title, or None."""
-    if not job_title or not isinstance(job_title, str):
+    normalized = normalize_match_text(job_title)
+    if not normalized:
         return None
-    if matches_non_target_domain(job_title):
+    if matches_non_target_domain(normalized):
         return None
 
     for phrase, pattern in _MULTI_WORD_ROLE_PATTERNS:
-        if pattern.search(job_title):
+        if pattern.search(normalized):
             return phrase
 
-    m = _SINGLE_WORD_ROLE_PATTERN.search(job_title)
+    m = _SINGLE_WORD_ROLE_PATTERN.search(normalized)
     if m:
         return m.group(0).lower()
     return None
@@ -402,13 +457,14 @@ def find_matching_role_in_details(details: str) -> Optional[str]:
     Return the matched high-precision target role term from free-form posting details,
     excluding boilerplate/generic words (e.g., 'it', 'software', 'analytics', 'digital transformation').
     """
-    if not details or not isinstance(details, str):
+    normalized = normalize_match_text(details)
+    if not normalized:
         return None
     for phrase, pattern in _DETAIL_MULTI_WORD_PATTERNS:
-        if pattern.search(details):
+        if pattern.search(normalized):
             return phrase
     if _DETAIL_SINGLE_WORD_ROLE_PATTERN is not None:
-        m = _DETAIL_SINGLE_WORD_ROLE_PATTERN.search(details)
+        m = _DETAIL_SINGLE_WORD_ROLE_PATTERN.search(normalized)
         if m:
             return m.group(0).lower()
     return None
@@ -424,9 +480,10 @@ def matches_role_in_details(details: str) -> bool:
 
 def matches_senior_or_managerial(job_title: str) -> bool:
     """Check if a job title explicitly indicates a senior or managerial role."""
-    if not job_title:
+    normalized = normalize_match_text(job_title)
+    if not normalized:
         return False
-    return bool(_SENIOR_MANAGERIAL_PATTERN.search(job_title))
+    return bool(_SENIOR_MANAGERIAL_PATTERN.search(normalized))
 
 
 def is_dual_level_title(job_title: str) -> bool:
@@ -446,7 +503,8 @@ def is_dual_level_title(job_title: str) -> bool:
 
 def matches_early_career(job_title: str, details: str = "") -> bool:
     """Check if title or listing details explicitly indicate an early-career role."""
-    if job_title and _EARLY_CAREER_TITLE_PATTERN.search(job_title):
+    normalized_title = normalize_match_text(job_title)
+    if normalized_title and _EARLY_CAREER_TITLE_PATTERN.search(normalized_title):
         return True
     if details and _EARLY_CAREER_DETAIL_PATTERN.search(details):
         return True
