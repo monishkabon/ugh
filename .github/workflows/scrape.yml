@@ -116,6 +116,67 @@ jobs:
             echo "IPv6 curl exit code: $?"
           fi
 
+      - name: Probe TopJobs IPv4/IPv6 connectivity
+        run: |
+          set +e
+          PROBE_URL="https://www.topjobs.lk/applicant/vacancybyfunctionalarea.jsp?FA=SDQ"
+          V4_OUT=$(curl -4 -sS --connect-timeout 6 --max-time 10 -o /dev/null -w "%{http_code}|%{remote_ip}|%{time_connect}" "$PROBE_URL" 2>/dev/null)
+          V4_EXIT=$?
+          V6_OUT=$(curl -6 -sS --connect-timeout 6 --max-time 10 -o /dev/null -w "%{http_code}|%{remote_ip}|%{time_connect}" "$PROBE_URL" 2>/dev/null)
+          V6_EXIT=$?
+          V4_OUT="$V4_OUT" V4_EXIT="$V4_EXIT" V6_OUT="$V6_OUT" V6_EXIT="$V6_EXIT" python3 - <<'PY'
+          import os
+
+          def _clean(val, default="unknown"):
+              text = " ".join(str(val or "").split())
+              return text[:120] if text else default
+
+          def _parse(out_str, exit_code):
+              parts = (out_str or "").split("|")
+              http_code = _clean(parts[0] if len(parts) > 0 else "", "000")
+              remote_ip = _clean(parts[1] if len(parts) > 1 else "", "unknown")
+              connect_s = _clean(parts[2] if len(parts) > 2 else "", "unknown")
+              return {
+                  "exit": _clean(exit_code, "unknown"),
+                  "http": http_code,
+                  "ip": remote_ip,
+                  "connect_s": connect_s,
+              }
+
+          v4 = _parse(os.environ.get("V4_OUT", ""), os.environ.get("V4_EXIT", ""))
+          v6 = _parse(os.environ.get("V6_OUT", ""), os.environ.get("V6_EXIT", ""))
+
+          print(
+              f"TopJobs Probe IPv4: exit={v4['exit']} http={v4['http']} "
+              f"remote_ip={v4['ip']} connect_s={v4['connect_s']}"
+          )
+          print(
+              f"TopJobs Probe IPv6: exit={v6['exit']} http={v6['http']} "
+              f"remote_ip={v6['ip']} connect_s={v6['connect_s']}"
+          )
+
+          exports = {
+              "TOPJOBS_PROBE_V4_EXIT": v4["exit"],
+              "TOPJOBS_PROBE_V4_HTTP": v4["http"],
+              "TOPJOBS_PROBE_V4_IP": v4["ip"],
+              "TOPJOBS_PROBE_V4_CONNECT_S": v4["connect_s"],
+              "TOPJOBS_PROBE_V6_EXIT": v6["exit"],
+              "TOPJOBS_PROBE_V6_HTTP": v6["http"],
+              "TOPJOBS_PROBE_V6_IP": v6["ip"],
+              "TOPJOBS_PROBE_V6_CONNECT_S": v6["connect_s"],
+          }
+          github_env = os.environ.get("GITHUB_ENV", "")
+          if github_env:
+              try:
+                  with open(github_env, "a", encoding="utf-8") as fh:
+                      for key, val in exports.items():
+                          safe_val = val.replace("\r", " ").replace("\n", " ")
+                          fh.write(f"{key}={safe_val}\n")
+              except Exception as exc:
+                  print(f"::warning::Failed to export TopJobs probe env vars: {exc}")
+          PY
+          exit 0
+
       - name: Log runner egress telemetry
         run: |
           set +e

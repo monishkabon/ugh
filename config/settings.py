@@ -22,10 +22,25 @@ ENABLE_VIRTUSA_SCRAPER = os.getenv("ENABLE_VIRTUSA_SCRAPER", "false").strip().lo
 ENABLE_TOPJOBS_ITT = os.getenv("ENABLE_TOPJOBS_ITT", "false").strip().lower() in ("1", "true", "yes")
 SCRAPER_IMPERSONATE = (os.getenv("SCRAPER_IMPERSONATE", "chrome") or "").strip() or "chrome"
 
-# Logging and detail-fetch limits
+# Logging, timeout, and detail-fetch limits
 SCRAPER_LOG_FILE = os.getenv("SCRAPER_LOG_FILE", os.path.join(BASE_DIR, "logs", "scraper.log"))
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 DEFAULT_MAX_DETAIL_FETCHES = int(os.getenv("MAX_DETAIL_FETCHES", "40"))
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = (os.getenv(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+        return value if value > 0 else default
+    except ValueError:
+        return default
+
+
+TOPJOBS_CONNECT_TIMEOUT = _env_int("TOPJOBS_CONNECT_TIMEOUT", 10)
+TOPJOBS_READ_TIMEOUT = _env_int("TOPJOBS_READ_TIMEOUT", 20)
 
 # Standard HTTP headers for impersonated scraping
 # Omit User-Agent and sec-ch-ua* so curl_cffi aligns headers with its active TLS/HTTP2 fingerprint.

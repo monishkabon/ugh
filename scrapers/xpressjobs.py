@@ -1,3 +1,4 @@
+import time
 import urllib.parse
 from typing import List, Set, Tuple
 
@@ -88,6 +89,8 @@ class XpressJobsScraper(BaseScraper):
         pending_candidates: List[Tuple[int, str, str, str, str]],
     ) -> bool:
         diag = self.last_diagnostic
+        req_start = time.monotonic()
+        response = None
         try:
             response = http_client.get(url, headers=headers, timeout=25)
             diag.http_status = response.status_code
@@ -142,12 +145,30 @@ class XpressJobsScraper(BaseScraper):
             return True
 
         except http_client.RequestException as e:
+            elapsed_ms = int((time.monotonic() - req_start) * 1000)
             self.logger.error(f"Request failed for XpressJobs URL {url}: {e}")
             if diag.raw_count == 0:
-                self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
+                self.record_error_diagnostic(
+                    STATUS_NETWORK_ERROR,
+                    response=getattr(e, "response", None) or response,
+                    exc=e,
+                    url=url,
+                    ip_family="default",
+                    elapsed_ms=elapsed_ms,
+                    phase="search",
+                )
             return False
         except Exception as e:
+            elapsed_ms = int((time.monotonic() - req_start) * 1000)
             self.logger.error(f"Error parsing XpressJobs data from {url}: {e}")
             if diag.raw_count == 0:
-                self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
+                self.record_error_diagnostic(
+                    STATUS_NETWORK_ERROR,
+                    response=getattr(e, "response", None) or response,
+                    exc=e,
+                    url=url,
+                    ip_family="default",
+                    elapsed_ms=elapsed_ms,
+                    phase="parse",
+                )
             return False

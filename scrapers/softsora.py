@@ -5,10 +5,10 @@ import time
 import urllib.parse
 from typing import Any, List, Optional, Sequence, Set, Tuple
 from bs4 import BeautifulSoup
-from curl_cffi.const import CurlIpResolve, CurlOpt
 
 from scrapers import http_client
 from scrapers.base import (
+    IPV4_CURL_OPTIONS,
     STATUS_LAYOUT_MISMATCH,
     STATUS_NETWORK_ERROR,
     STATUS_RATE_LIMITED,
@@ -28,7 +28,7 @@ class SoftSoraScraper(BaseScraper):
     """
 
     CAREERS_PAGE_URL = "https://softsora.com/careers"
-    IPV4_CURL_OPTIONS = {CurlOpt.IPRESOLVE: int(CurlIpResolve.V4)}
+    IPV4_CURL_OPTIONS = IPV4_CURL_OPTIONS
     EMPTY_MARKERS = (
         "no current openings",
         "no open positions",
@@ -222,6 +222,8 @@ class SoftSoraScraper(BaseScraper):
         """Fetch SoftSora careers page with bounded retry/backoff on transient network or server errors."""
         diag = self.last_diagnostic
         for attempt in range(self.max_retries + 1):
+            attempt_start = time.monotonic()
+            response = None
             try:
                 response = http_client.get(
                     self.CAREERS_PAGE_URL,
@@ -229,6 +231,7 @@ class SoftSoraScraper(BaseScraper):
                     timeout=(15, 30),
                     curl_options=self.IPV4_CURL_OPTIONS,
                 )
+                elapsed_ms = int((time.monotonic() - attempt_start) * 1000)
                 raw_status = getattr(response, "status_code", 200)
                 status_code = raw_status if isinstance(raw_status, int) else 200
                 diag.http_status = status_code
@@ -253,10 +256,15 @@ class SoftSoraScraper(BaseScraper):
                         time.sleep(wait_s)
                         continue
                     self.logger.warning("SoftSora rate limit reached (HTTP 429) after retries.")
-                    self.set_diagnostic_status(
+                    self.record_error_diagnostic(
                         STATUS_RATE_LIMITED,
-                        "SoftSora returned HTTP 429 after retries.",
+                        response=response,
+                        url=self.CAREERS_PAGE_URL,
                         http_status=429,
+                        ip_family="ipv4",
+                        elapsed_ms=elapsed_ms,
+                        phase="listing",
+                        note="SoftSora returned HTTP 429 after retries.",
                     )
                     return None
 
@@ -272,12 +280,13 @@ class SoftSoraScraper(BaseScraper):
                         )
                         time.sleep(wait_s)
                         continue
-                    response.raise_for_status()
+                    self.raise_for_status(response, url=self.CAREERS_PAGE_URL)
 
-                response.raise_for_status()
+                self.raise_for_status(response, url=self.CAREERS_PAGE_URL)
                 return response
 
             except http_client.RequestException as exc:
+                elapsed_ms = int((time.monotonic() - attempt_start) * 1000)
                 if attempt < self.max_retries:
                     wait_s = self.compute_backoff_delay(
                         attempt + 1,
@@ -290,7 +299,15 @@ class SoftSoraScraper(BaseScraper):
                     time.sleep(wait_s)
                     continue
                 self.logger.error(f"SoftSora HTML scrape failed: {exc}")
-                self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(exc))
+                self.record_error_diagnostic(
+                    STATUS_NETWORK_ERROR,
+                    response=getattr(exc, "response", None) or response,
+                    exc=exc,
+                    url=self.CAREERS_PAGE_URL,
+                    ip_family="ipv4",
+                    elapsed_ms=elapsed_ms,
+                    phase="listing",
+                )
                 return None
         return None
 
@@ -386,6 +403,13 @@ class SoftSoraScraper(BaseScraper):
 
         except Exception as e:
             self.logger.error(f"SoftSora HTML parsing error: {e}")
-            self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
+            self.record_error_diagnostic(
+                STATUS_NETWORK_ERROR,
+                response=response,
+                exc=e,
+                url=self.CAREERS_PAGE_URL,
+                ip_family="ipv4",
+                phase="parse",
+            )
 
         return found_jobs

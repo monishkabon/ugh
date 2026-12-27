@@ -4,10 +4,13 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from scrapers import http_client
 from scrapers.base import (
+    BLOCKER_CLOUDFLARE_CHALLENGE,
     STATUS_BLOCKED,
     STATUS_NETWORK_ERROR,
     STATUS_RATE_LIMITED,
     BaseScraper,
+    ErrorDiagnostic,
+    build_error_diagnostic,
     extract_dict_details,
     extract_html_detail_text,
 )
@@ -160,6 +163,23 @@ class WorkdayScraper(BaseScraper):
         saw_blocked = False
         rate_limited_companies: List[str] = []
         blocked_companies: List[str] = []
+        best_error_diag: Optional[ErrorDiagnostic] = None
+
+        def _diag_priority(candidate: Optional[ErrorDiagnostic]) -> int:
+            if candidate is None:
+                return 0
+            if candidate.blocker_class == BLOCKER_CLOUDFLARE_CHALLENGE:
+                return 4
+            if candidate.http_status == 429:
+                return 3
+            if candidate.http_status == 403:
+                return 2
+            return 1
+
+        def _consider_diag(candidate: Optional[ErrorDiagnostic]) -> None:
+            nonlocal best_error_diag
+            if _diag_priority(candidate) > _diag_priority(best_error_diag):
+                best_error_diag = candidate
 
         headers = http_client.sanitize_headers({
             **DEFAULT_HEADERS,
@@ -189,6 +209,8 @@ class WorkdayScraper(BaseScraper):
                 for page in range(max_pages):
                     if self.request_delay > 0 and (query != queries[0] or page > 0):
                         time.sleep(self.request_delay + random.uniform(0.0, 1.5))
+                    req_start = time.monotonic()
+                    response = None
                     try:
                         payload: Dict[str, Any] = {
                             "appliedFacets": applied_facets,
@@ -199,7 +221,7 @@ class WorkdayScraper(BaseScraper):
 
                         response = self._post_with_retry(session, api_url, tenant_headers, payload)
                         diag.http_status = response.status_code
-                        response.raise_for_status()
+                        self.raise_for_status(response, url=api_url)
                         any_success = True
                         data = response.json()
 
@@ -270,7 +292,8 @@ class WorkdayScraper(BaseScraper):
                             break
 
                     except http_client.RequestException as e:
-                        resp = getattr(e, "response", None)
+                        elapsed_ms = int((time.monotonic() - req_start) * 1000)
+                        resp = getattr(e, "response", None) or response
                         status_code = getattr(resp, "status_code", None)
                         if status_code == 429:
                             saw_rate_limit = True
@@ -283,6 +306,21 @@ class WorkdayScraper(BaseScraper):
                             )
                             if label not in rate_limited_companies:
                                 rate_limited_companies.append(label)
+                            _consider_diag(
+                                build_error_diagnostic(
+                                    portal_name=self.name,
+                                    error_category=STATUS_RATE_LIMITED,
+                                    response=resp,
+                                    exc=e,
+                                    url=api_url,
+                                    http_status=429,
+                                    ip_family="default",
+                                    elapsed_ms=elapsed_ms,
+                                    partial_context=label,
+                                    tenant=company_name,
+                                    phase="search",
+                                )
+                            )
                             self.logger.warning(
                                 f"Workday rate limit reached (HTTP 429) for {company_name} (query '{query}')."
                             )
@@ -299,6 +337,21 @@ class WorkdayScraper(BaseScraper):
                             )
                             if label not in blocked_companies:
                                 blocked_companies.append(label)
+                            _consider_diag(
+                                build_error_diagnostic(
+                                    portal_name=self.name,
+                                    error_category=STATUS_BLOCKED,
+                                    response=resp,
+                                    exc=e,
+                                    url=api_url,
+                                    http_status=403,
+                                    ip_family="default",
+                                    elapsed_ms=elapsed_ms,
+                                    partial_context=label,
+                                    tenant=company_name,
+                                    phase="search",
+                                )
+                            )
                             self.logger.warning(
                                 f"Workday access blocked (HTTP 403) for {company_name} (query '{query}')."
                             )
@@ -306,15 +359,50 @@ class WorkdayScraper(BaseScraper):
                         self.logger.error(
                             f"Workday scrape failed for {company_name} (query '{query}'): {e}"
                         )
+                        err_diag = build_error_diagnostic(
+                            portal_name=self.name,
+                            error_category=STATUS_NETWORK_ERROR,
+                            response=resp,
+                            exc=e,
+                            url=api_url,
+                            http_status=status_code if isinstance(status_code, int) else None,
+                            ip_family="default",
+                            elapsed_ms=elapsed_ms,
+                            tenant=company_name,
+                            phase="search",
+                        )
+                        _consider_diag(err_diag)
                         if not any_success:
-                            self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e), http_status=status_code)
+                            self.set_diagnostic_status(
+                                STATUS_NETWORK_ERROR,
+                                err_diag.summary,
+                                http_status=err_diag.http_status,
+                                error_diagnostic=err_diag,
+                            )
                         break
                     except Exception as e:
+                        elapsed_ms = int((time.monotonic() - req_start) * 1000)
                         self.logger.error(
                             f"Workday parsing error for {company_name} (query '{query}'): {e}"
                         )
+                        err_diag = build_error_diagnostic(
+                            portal_name=self.name,
+                            error_category=STATUS_NETWORK_ERROR,
+                            response=response,
+                            exc=e,
+                            url=api_url,
+                            ip_family="default",
+                            elapsed_ms=elapsed_ms,
+                            tenant=company_name,
+                            phase="parse",
+                        )
+                        _consider_diag(err_diag)
                         if not any_success:
-                            self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
+                            self.set_diagnostic_status(
+                                STATUS_NETWORK_ERROR,
+                                err_diag.summary,
+                                error_diagnostic=err_diag,
+                            )
                         break
 
         pending_candidates.sort(key=lambda item: item[0])
@@ -349,8 +437,23 @@ class WorkdayScraper(BaseScraper):
                     if self._last_detail_http_status == 429:
                         saw_rate_limit = True
                         rate_limited_detail_tenants.add(company_name)
-                        if company_name not in rate_limited_companies:
-                            rate_limited_companies.append(f"{company_name} (detail 429)")
+                        detail_label = f"{company_name} (detail 429)"
+                        if company_name not in rate_limited_companies and detail_label not in rate_limited_companies:
+                            rate_limited_companies.append(detail_label)
+                        detail_diag = self._last_detail_diagnostic or build_error_diagnostic(
+                            portal_name=self.name,
+                            error_category=STATUS_RATE_LIMITED,
+                            url=detail_url,
+                            http_status=429,
+                            ip_family="default",
+                            tenant=company_name,
+                            phase="detail",
+                            partial_context=detail_label,
+                        )
+                        detail_diag.tenant = company_name
+                        detail_diag.phase = "detail"
+                        detail_diag.partial_context = detail_label
+                        _consider_diag(detail_diag)
                 else:
                     diag.detail_fetches_skipped_cap += 1
 
@@ -370,31 +473,49 @@ class WorkdayScraper(BaseScraper):
 
         if saw_rate_limit:
             all_affected = list(rate_limited_companies) + list(blocked_companies)
+            affected_str = ", ".join(all_affected) or "all"
             if not any_success:
-                self.set_diagnostic_status(
-                    STATUS_RATE_LIMITED,
-                    f"Rate limited (HTTP 429) across queried Workday tenants: {', '.join(all_affected) or 'all'}.",
-                    http_status=429,
-                )
+                msg = f"Rate limited (HTTP 429) across queried Workday tenants: {affected_str}."
             else:
-                self.set_diagnostic_status(
-                    STATUS_RATE_LIMITED,
-                    f"Partial results collected; HTTP 429 on {', '.join(all_affected)}.",
-                    http_status=429,
-                )
+                msg = f"Partial results collected; HTTP 429 on {affected_str}."
+            final_err_diag = best_error_diag or build_error_diagnostic(
+                portal_name=self.name,
+                error_category=STATUS_RATE_LIMITED,
+                http_status=429,
+                ip_family="default",
+                partial_context=affected_str,
+                note=msg,
+            )
+            final_err_diag.error_category = STATUS_RATE_LIMITED
+            final_err_diag.partial_context = affected_str
+            self.set_diagnostic_status(
+                STATUS_RATE_LIMITED,
+                msg,
+                http_status=429,
+                error_diagnostic=final_err_diag,
+            )
         elif saw_blocked:
+            blocked_str = ", ".join(blocked_companies) or "all"
             if not any_success:
-                self.set_diagnostic_status(
-                    STATUS_BLOCKED,
-                    f"Blocked (HTTP 403) across queried Workday tenants: {', '.join(blocked_companies) or 'all'}.",
-                    http_status=403,
-                )
+                msg = f"Blocked (HTTP 403) across queried Workday tenants: {blocked_str}."
             else:
-                self.set_diagnostic_status(
-                    STATUS_BLOCKED,
-                    f"Partial results collected; HTTP 403 on {', '.join(blocked_companies)}.",
-                    http_status=403,
-                )
+                msg = f"Partial results collected; HTTP 403 on {blocked_str}."
+            final_err_diag = best_error_diag or build_error_diagnostic(
+                portal_name=self.name,
+                error_category=STATUS_BLOCKED,
+                http_status=403,
+                ip_family="default",
+                partial_context=blocked_str,
+                note=msg,
+            )
+            final_err_diag.error_category = STATUS_BLOCKED
+            final_err_diag.partial_context = blocked_str
+            self.set_diagnostic_status(
+                STATUS_BLOCKED,
+                msg,
+                http_status=403,
+                error_diagnostic=final_err_diag,
+            )
         else:
             self.finalize_diagnostic(empty_confirmed=any_success and diag.raw_count == 0)
         return found_jobs

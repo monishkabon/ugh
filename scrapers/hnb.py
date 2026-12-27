@@ -1,4 +1,5 @@
 import html
+import time
 from typing import List, Set
 
 from scrapers import http_client
@@ -47,11 +48,13 @@ class HnbScraper(BaseScraper):
         }
 
         for page in range(1, self.max_pages + 1):
+            url = (
+                f"{self.API_URL}?page={page}&pageSize={self.page_size}"
+                f"&sortBy=SortedCreateDate+DESC&organizationId={self.ORGANIZATION_ID}"
+            )
+            req_start = time.monotonic()
+            response = None
             try:
-                url = (
-                    f"{self.API_URL}?page={page}&pageSize={self.page_size}"
-                    f"&sortBy=SortedCreateDate+DESC&organizationId={self.ORGANIZATION_ID}"
-                )
                 response = http_client.get(url, headers=headers, timeout=20)
                 diag.http_status = response.status_code
                 self.raise_for_status(response, url=url)
@@ -128,14 +131,32 @@ class HnbScraper(BaseScraper):
                     break
 
             except http_client.RequestException as e:
+                elapsed_ms = int((time.monotonic() - req_start) * 1000)
                 self.logger.error(f"HNB scrape failed on page {page}: {e}")
                 if not any_success:
-                    self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
+                    self.record_error_diagnostic(
+                        STATUS_NETWORK_ERROR,
+                        response=getattr(e, "response", None) or response,
+                        exc=e,
+                        url=url,
+                        ip_family="default",
+                        elapsed_ms=elapsed_ms,
+                        phase="listing",
+                    )
                 break
             except Exception as e:
+                elapsed_ms = int((time.monotonic() - req_start) * 1000)
                 self.logger.error(f"HNB parsing error on page {page}: {e}")
                 if not any_success:
-                    self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
+                    self.record_error_diagnostic(
+                        STATUS_NETWORK_ERROR,
+                        response=getattr(e, "response", None) or response,
+                        exc=e,
+                        url=url,
+                        ip_family="default",
+                        elapsed_ms=elapsed_ms,
+                        phase="parse",
+                    )
                 break
 
         self.finalize_diagnostic(empty_confirmed=any_success and diag.raw_count == 0)
