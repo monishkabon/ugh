@@ -609,7 +609,7 @@ class TestUnifiedErrorDiagnostics(unittest.TestCase):
 
 
 class TestMultiChannelReporting(unittest.TestCase):
-    """US3: Verify Discord rich diagnostics, limits, Runner Egress, CI link, and $GITHUB_STEP_SUMMARY."""
+    """US3: Verify Discord rich diagnostics, limits, Runner Egress, CI link, and run-summary.html."""
 
     def _base_report(self, **overrides):
         from services.run_reporter import RunDiagnosticReport
@@ -631,13 +631,11 @@ class TestMultiChannelReporting(unittest.TestCase):
         defaults.update(overrides)
         return RunDiagnosticReport(**defaults)
 
-    def test_discord_and_job_summary_render_rich_diagnostics_egress_probe_and_ci_link(self):
+    def test_discord_and_html_summary_render_rich_diagnostics_egress_probe_and_ci_link(self):
         from services.run_reporter import (
             build_discord_payload,
-            format_github_step_summary,
             format_html_run_summary,
             send_discord_run_report,
-            write_github_step_summary,
         )
 
         alb_ed = build_error_diagnostic(
@@ -726,7 +724,6 @@ class TestMultiChannelReporting(unittest.TestCase):
 
         with patch.dict(os.environ, ci_env, clear=False):
             payload = build_discord_payload(report)
-            md = format_github_step_summary(report)
             html_report = format_html_run_summary(report)
 
         self.assertIn("run-summary.html", payload["embeds"][0]["description"])
@@ -780,39 +777,13 @@ class TestMultiChannelReporting(unittest.TestCase):
         self.assertNotIn("secret-tok", json.dumps(payload))
         self.assertNotIn("secret-c", json.dumps(payload))
 
-        # Job summary checks
-        self.assertIn("20.115.10.x", md)
-        self.assertNotIn("20.115.10.42", md)
-        self.assertIn("### TopJobs Connectivity Probe", md)
-        self.assertIn("| IPv4 | `0` | `200` | `122.255.1.10` | `0.190` |", md)
-        self.assertIn("| IPv6 | `28` | `000` | `unknown` | `6.001` |", md)
-        self.assertIn("| Portal | Status | Blocker Class | Transport / IP | Server | Endpoint | Short Cause |", md)
-        self.assertIn("<details>", md)
-        self.assertIn("</details>", md)
-        self.assertIn("```json", md)
-        self.assertIn('"server": "awselb/2.0"', md)
-        self.assertNotIn("secret-tok", md)
-        self.assertNotIn("secret-c", md)
-
-        # Unset GITHUB_STEP_SUMMARY skips cleanly; set writes file cleanly
-        with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}, clear=False):
-            self.assertFalse(write_github_step_summary(report))
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            summary_path = os.path.join(tmpdir, "summary.md")
-            with patch.dict(os.environ, {**ci_env, "GITHUB_STEP_SUMMARY": summary_path}, clear=False):
-                self.assertTrue(write_github_step_summary(report))
-            written = Path(summary_path).read_text(encoding="utf-8")
-            self.assertIn("### TopJobs Connectivity Probe", written)
-            self.assertIn("<details>", written)
-
     def test_discord_stress_test_12_degraded_portals_with_huge_html_respects_all_limits(self):
         from services.run_reporter import (
             DISCORD_MAX_EMBED_TOTAL,
             DISCORD_MAX_FIELD_VALUE_LEN,
             build_discord_payload,
             compute_embed_total_chars,
-            format_github_step_summary,
+            format_html_run_summary,
         )
 
         webhook = "https://discord.com/api/webhooks/555/ultra-secret-hook"
@@ -846,7 +817,7 @@ class TestMultiChannelReporting(unittest.TestCase):
         report = self._base_report(portal_diagnostics=degraded)
         with patch.dict(os.environ, {"DISCORD_WEBHOOK_URL": webhook}, clear=False):
             payload = build_discord_payload(report, extra_secrets=[webhook])
-            md = format_github_step_summary(report)
+            html_out = format_html_run_summary(report, extra_secrets=[webhook])
 
         embed = payload["embeds"][0]
         for fld in embed["fields"]:
@@ -855,13 +826,13 @@ class TestMultiChannelReporting(unittest.TestCase):
         fields = {f["name"]: f["value"] for f in embed["fields"]}
         self.assertIn("more)", fields["Degraded Portals"])
         self.assertNotIn(webhook, json.dumps(payload))
-        self.assertNotIn(webhook, md)
-        # Ensure embedded </details> inside body cannot break outer <details> balance
-        self.assertEqual(md.count("<details>"), 12)
-        self.assertEqual(md.count("</details>"), 12)
+        self.assertNotIn(webhook, html_out)
+        # Ensure embedded </details> inside body is escaped and cannot break outer <details> balance
+        self.assertEqual(html_out.count("<details>"), 12)
+        self.assertEqual(html_out.count("</details>"), 12)
 
     def test_healthy_local_run_omits_probe_and_uses_local_unavailable_fallback(self):
-        from services.run_reporter import build_discord_payload, format_github_step_summary
+        from services.run_reporter import build_discord_payload, format_html_run_summary
 
         clean_env = {
             "RUNNER_EGRESS_IP": "",
@@ -878,7 +849,7 @@ class TestMultiChannelReporting(unittest.TestCase):
         report = self._base_report()
         with patch.dict(os.environ, clean_env, clear=False):
             payload = build_discord_payload(report)
-            md = format_github_step_summary(report)
+            html_out = format_html_run_summary(report)
 
         embed = payload["embeds"][0]
         self.assertNotIn("url", embed)
@@ -886,9 +857,9 @@ class TestMultiChannelReporting(unittest.TestCase):
         self.assertNotIn("Runner Egress", field_names)
         fields = {f["name"]: f["value"] for f in embed["fields"]}
         self.assertEqual(fields["Degraded Portals"], "None")
-        self.assertIn("local / unavailable", md)
-        self.assertNotIn("### TopJobs Connectivity Probe", md)
-        self.assertNotIn("<details>", md)
+        self.assertIn("local / unavailable", html_out)
+        self.assertNotIn("TopJobs Connectivity Probe", html_out)
+        self.assertNotIn("<details>", html_out)
 
     @patch("main.send_discord_run_report", return_value=True)
     @patch("main.send_email_notification")
@@ -1000,7 +971,7 @@ class TestPartialDegradationContext(unittest.TestCase):
         from services.run_reporter import (
             RunDiagnosticReport,
             build_discord_payload,
-            format_github_step_summary,
+            format_html_run_summary,
         )
 
         # Scenario A: LSEG hits 429 Cloudflare challenge while Sysco LABS succeeds
@@ -1057,9 +1028,9 @@ class TestPartialDegradationContext(unittest.TestCase):
         self.assertIn("cloudflare_challenge", discord_fields["Degraded Portals"])
         self.assertIn("cf-mitigated=challenge", discord_fields["Degraded Portals"])
         self.assertIn("LSEG (Cloudflare challenge)", discord_fields["Degraded Portals"])
-        md = format_github_step_summary(report)
-        self.assertIn("cloudflare_challenge", md)
-        self.assertIn("LSEG (Cloudflare challenge)", md)
+        html_out = format_html_run_summary(report)
+        self.assertIn("cloudflare_challenge", html_out)
+        self.assertIn("LSEG (Cloudflare challenge)", html_out)
 
         # Scenario B: LSEG search succeeds, detail request returns plain 429 with Retry-After: 60
         lseg_detail_session = MagicMock()

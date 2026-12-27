@@ -34,13 +34,11 @@ from services.run_reporter import (
     compute_embed_total_chars,
     encode_html_summary_attachment,
     enforce_discord_limits,
-    format_github_step_summary,
     format_html_run_summary,
     resolve_report_mode,
     send_discord_run_report,
     should_send_report,
     truncate_log_attachment,
-    write_github_step_summary,
 )
 
 
@@ -333,70 +331,6 @@ class TestRunReporter(unittest.TestCase):
         self.assertFalse(should_send_report(REPORT_MODE_ERRORS, True, healthy, explicit_override=True))
         self.assertTrue(should_send_report(REPORT_MODE_ERRORS, True, degraded, explicit_override=True))
         self.assertFalse(should_send_report(REPORT_MODE_NEVER, True, errored, explicit_override=True))
-
-    def test_github_step_summary_formatting_escaping_and_file_writing(self):
-        secret_hook = "https://discord.com/api/webhooks/444/secret-summary-hook"
-        report = _make_report(
-            trigger="workflow_dispatch",
-            mode="normal",
-            weekly_ok=False,
-            errors=[
-                RunErrorRecord(
-                    stage="MasScraper",
-                    error_type="RuntimeError",
-                    message=f"Bad pipe | newline\nand hook {secret_hook}",
-                )
-            ],
-            portal_diagnostics=[
-                PortalDiagnostic(
-                    portal_name="WSO2",
-                    status=STATUS_OK,
-                    http_status=200,
-                    raw_count=8,
-                ),
-                PortalDiagnostic(
-                    portal_name="Virtusa",
-                    status=STATUS_BLOCKED,
-                    http_status=403,
-                    message="Akamai | WAF\nblocked",
-                ),
-            ],
-        )
-
-        with patch.dict(os.environ, {"DISCORD_WEBHOOK_URL": secret_hook}, clear=False):
-            md = format_github_step_summary(report)
-
-        self.assertIn("Error", md)
-        self.assertIn("workflow_dispatch / normal", md)
-        self.assertIn("14.25s", md)
-        self.assertIn("18", md)
-        self.assertIn("MasScraper", md)
-        self.assertIn("Virtusa", md)
-        self.assertIn("| Portal |", md)
-        self.assertIn("Akamai \\| WAF blocked", md)
-        self.assertNotIn(secret_hook, md)
-        self.assertIn("[REDACTED]", md)
-
-        # Unset GITHUB_STEP_SUMMARY skips cleanly
-        with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}, clear=False):
-            self.assertFalse(write_github_step_summary(report))
-
-        # Valid file path appends summary
-        with tempfile.TemporaryDirectory() as tmpdir:
-            summary_file = os.path.join(tmpdir, "step_summary.md")
-            with patch.dict(
-                os.environ,
-                {"GITHUB_STEP_SUMMARY": summary_file, "DISCORD_WEBHOOK_URL": secret_hook},
-                clear=False,
-            ):
-                self.assertTrue(write_github_step_summary(report))
-            with open(summary_file, "r", encoding="utf-8") as fh:
-                written = fh.read()
-            self.assertIn("| Portal |", written)
-            self.assertNotIn(secret_hook, written)
-
-            # Directory path triggers OSError -> returns False without raising
-            self.assertFalse(write_github_step_summary(report, summary_path=tmpdir))
 
 
 if __name__ == "__main__":
