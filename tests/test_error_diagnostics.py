@@ -635,6 +635,8 @@ class TestMultiChannelReporting(unittest.TestCase):
         from services.run_reporter import (
             build_discord_payload,
             format_github_step_summary,
+            format_html_run_summary,
+            send_discord_run_report,
             write_github_step_summary,
         )
 
@@ -725,6 +727,33 @@ class TestMultiChannelReporting(unittest.TestCase):
         with patch.dict(os.environ, ci_env, clear=False):
             payload = build_discord_payload(report)
             md = format_github_step_summary(report)
+            html_report = format_html_run_summary(report)
+
+        self.assertIn("run-summary.html", payload["embeds"][0]["description"])
+        self.assertIn("<!DOCTYPE html>", html_report)
+        self.assertIn("20.115.10.x", html_report)
+        self.assertNotIn("20.115.10.42", html_report)
+        self.assertIn("TopJobs Connectivity Probe", html_report)
+        self.assertIn("122.255.1.10", html_report)
+        self.assertIn("aws_elb_waf", html_report)
+        self.assertIn("awselb/2.0", html_report)
+        self.assertIn("connect_timeout", html_report)
+        self.assertIn("1/3 search, 0 detail", html_report)
+        self.assertIn("<details>", html_report)
+        self.assertNotIn("secret-tok", html_report)
+        self.assertNotIn("secret-c", html_report)
+
+        with patch("services.run_reporter.requests.post") as mock_post:
+            mock_post.return_value = MagicMock(status_code=204, text="")
+            with patch.dict(os.environ, ci_env, clear=False):
+                ok = send_discord_run_report(
+                    report, webhook_url="https://discord.com/api/webhooks/1/tok"
+                )
+            self.assertTrue(ok)
+            fname, fbytes, ctype = mock_post.call_args.kwargs["files"]["files[0]"]
+            self.assertEqual(fname, "run-summary.html")
+            self.assertIn("text/html", ctype)
+            self.assertNotIn("20.115.10.42", fbytes.decode("utf-8"))
 
         embed = payload["embeds"][0]
         self.assertEqual(embed["url"], "https://github.com/owner/job-scraper/actions/runs/987654321")
@@ -861,7 +890,6 @@ class TestMultiChannelReporting(unittest.TestCase):
         self.assertNotIn("### TopJobs Connectivity Probe", md)
         self.assertNotIn("<details>", md)
 
-    @patch("main.write_github_step_summary", return_value=True)
     @patch("main.send_discord_run_report", return_value=True)
     @patch("main.send_email_notification")
     @patch("main.save_seen_jobs")
@@ -874,7 +902,6 @@ class TestMultiChannelReporting(unittest.TestCase):
         _mock_save,
         _mock_email,
         mock_discord,
-        mock_summary,
     ):
         import logging
         import main
@@ -917,6 +944,7 @@ class TestMultiChannelReporting(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmpdir:
                 log_path = os.path.join(tmpdir, "scraper.log")
                 hist_path = os.path.join(tmpdir, "history.jsonl")
+                summary_path = os.path.join(tmpdir, "step_summary.md")
                 env = {
                     "RUNNER_EGRESS_IP": "20.115.10.42",
                     "RUNNER_EGRESS_COUNTRY": "US",
@@ -929,12 +957,15 @@ class TestMultiChannelReporting(unittest.TestCase):
                     "GITHUB_SERVER_URL": "https://github.com",
                     "GITHUB_REPOSITORY": "owner/repo",
                     "GITHUB_RUN_ID": "123456",
+                    "GITHUB_STEP_SUMMARY": summary_path,
                     "DISCORD_REPORT_MODE": "always",
                 }
                 try:
                     with patch.dict(os.environ, env, clear=False):
                         ok = main.run_scraper(history_file=hist_path, log_file=log_path)
                     self.assertTrue(ok)
+                    # Discord-only summary: GITHUB_STEP_SUMMARY is not written
+                    self.assertFalse(os.path.exists(summary_path))
                 finally:
                     root = logging.getLogger()
                     abs_log = os.path.abspath(log_path)
@@ -943,7 +974,6 @@ class TestMultiChannelReporting(unittest.TestCase):
                             root.removeHandler(h)
                             h.close()
 
-            mock_summary.assert_called_once()
             mock_discord.assert_called_once()
             rep = mock_discord.call_args[0][0]
             self.assertIsNotNone(rep.egress_summary)

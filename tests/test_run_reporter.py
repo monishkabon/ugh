@@ -32,8 +32,10 @@ from services.run_reporter import (
     RunErrorRecord,
     build_discord_payload,
     compute_embed_total_chars,
+    encode_html_summary_attachment,
     enforce_discord_limits,
     format_github_step_summary,
+    format_html_run_summary,
     resolve_report_mode,
     send_discord_run_report,
     should_send_report,
@@ -193,7 +195,7 @@ class TestRunReporter(unittest.TestCase):
         self.assertIn("[REDACTED]", decoded)
 
     @patch("services.run_reporter.requests.post")
-    def test_send_discord_run_report_multipart_upload_and_empty_log_fallback(self, mock_post):
+    def test_send_discord_run_report_attaches_redacted_html_summary(self, mock_post):
         mock_post.return_value = MagicMock(status_code=204, text="")
         webhook = "https://discord.com/api/webhooks/222/secret-abc"
         env = {
@@ -215,23 +217,51 @@ class TestRunReporter(unittest.TestCase):
         self.assertIn("payload_json", kwargs["data"])
         self.assertIn("files", kwargs)
         filename, file_bytes, content_type = kwargs["files"]["files[0]"]
-        self.assertEqual(filename, "run-report.log")
-        self.assertIn("text/plain", content_type)
-        attached_text = file_bytes.decode("utf-8")
-        self.assertNotIn(webhook, attached_text)
-        self.assertNotIn("app-password-secret", attached_text)
-        self.assertNotIn("subscriber@example.com", attached_text)
-        self.assertIn("[REDACTED]", attached_text)
+        self.assertEqual(filename, "run-summary.html")
+        self.assertIn("text/html", content_type)
+        attached_html = file_bytes.decode("utf-8")
+        self.assertIn("<!DOCTYPE html>", attached_html)
+        self.assertIn("Full Run Log (redacted)", attached_html)
+        self.assertNotIn(webhook, attached_html)
+        self.assertNotIn("app-password-secret", attached_html)
+        self.assertNotIn("subscriber@example.com", attached_html)
+        self.assertIn("[REDACTED]", attached_html)
 
-        # Empty log sends plain JSON without empty attachment
+        # Empty run_log still attaches self-contained run-summary.html without empty log block
         mock_post.reset_mock()
         empty_log_report = _make_report(run_log="")
         with patch.dict(os.environ, env, clear=False):
             ok_empty = send_discord_run_report(empty_log_report)
         self.assertTrue(ok_empty)
         _, empty_kwargs = mock_post.call_args
-        self.assertIn("json", empty_kwargs)
-        self.assertNotIn("files", empty_kwargs)
+        self.assertIn("files", empty_kwargs)
+        e_filename, e_bytes, _ = empty_kwargs["files"]["files[0]"]
+        self.assertEqual(e_filename, "run-summary.html")
+        e_html = e_bytes.decode("utf-8")
+        self.assertIn("<!DOCTYPE html>", e_html)
+        self.assertNotIn("Full Run Log (redacted)", e_html)
+
+    def test_html_summary_escapes_xss_redacts_secrets_and_caps_size(self):
+        secret_hook = "https://discord.com/api/webhooks/444/secret-html-hook"
+        report = _make_report(
+            errors=[
+                RunErrorRecord(
+                    stage="Bad<script>alert(1)</script>",
+                    error_type="RuntimeError",
+                    message=f"Boom with {secret_hook}",
+                )
+            ],
+            run_log=("log line " * 50000) + secret_hook,
+        )
+        with patch.dict(os.environ, {"DISCORD_WEBHOOK_URL": secret_hook}, clear=False):
+            html_out = format_html_run_summary(report, extra_secrets=[secret_hook])
+            capped = encode_html_summary_attachment(report, max_bytes=32 * 1024, extra_secrets=[secret_hook])
+
+        self.assertNotIn("<script>alert(1)</script>", html_out)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_out)
+        self.assertNotIn(secret_hook, html_out)
+        self.assertIn("[REDACTED]", html_out)
+        self.assertLessEqual(len(capped), 32 * 1024)
 
     @patch("services.run_reporter.requests.post")
     def test_send_discord_run_report_missing_url_and_http_failure_never_leak_webhook(

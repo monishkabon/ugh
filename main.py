@@ -34,7 +34,6 @@ from services.run_reporter import (
     resolve_report_mode,
     send_discord_run_report,
     should_send_report,
-    write_github_step_summary,
 )
 from services.storage import load_seen_jobs, save_seen_jobs
 from services.trend_report import TrendReportError, build_trend_report, build_weekly_report
@@ -108,12 +107,7 @@ def _dispatch_run_reports(
     discord_mode: str,
     discord_explicit: bool,
 ) -> None:
-    """Write GitHub step summary and dispatch Discord run report safely."""
-    try:
-        write_github_step_summary(report)
-    except Exception as exc:
-        logger.warning(f"GitHub step summary error: {redact_text(str(exc))}")
-
+    """Dispatch Discord run report (with attached run-summary.html) safely."""
     if should_send_report(
         discord_mode,
         is_dry_run=is_dry_run,

@@ -54,7 +54,6 @@ class TestOrchestration(unittest.TestCase):
         )
         if mock_reporters:
             patches.append(patch("main.send_discord_run_report", return_value=False))
-            patches.append(patch("main.write_github_step_summary", return_value=False))
         for p in patches:
             p.start()
         return patches
@@ -305,9 +304,10 @@ class TestOrchestration(unittest.TestCase):
         self.assertNotIn("SEND_RUN_REPORT", content)
         self.assertIn("discord_report_mode", content)
         self.assertNotIn("run_report_mode", content)
-        self.assertIn("GITHUB_STEP_SUMMARY", content)
-        self.assertIn("if: ${{ always() }}", content)
-        self.assertIn("logs/scraper.log", content)
+        self.assertNotIn("actions/upload-artifact", content)
+        self.assertNotIn("GITHUB_STEP_SUMMARY", content)
+        self.assertIn("Probe TopJobs IPv4/IPv6 connectivity", content)
+        self.assertIn("Log runner egress telemetry", content)
         self.assertIn("job_history.jsonl", content)
         self.assertIn("seenjobs.txt", content)
 
@@ -529,7 +529,8 @@ class TestOrchestration(unittest.TestCase):
                         )
                         self.assertTrue(ok)
                         mock_discord.assert_not_called()
-                        self.assertTrue(os.path.exists(summary_path))
+                        # Discord-only summary: GITHUB_STEP_SUMMARY is disabled
+                        self.assertFalse(os.path.exists(summary_path))
 
                         # Explicit argument overrides dry-run suppression and tags mode='dry-run'
                         ok_override = run_scraper(
@@ -548,7 +549,6 @@ class TestOrchestration(unittest.TestCase):
             for p in patches:
                 p.stop()
 
-    @patch("main.write_github_step_summary", return_value=True)
     @patch("main.send_discord_run_report")
     @patch("main.send_email_notification")
     @patch("main.save_seen_jobs")
@@ -561,7 +561,6 @@ class TestOrchestration(unittest.TestCase):
         mock_save_seen,
         mock_send_alert,
         mock_discord,
-        _mock_summary,
     ):
         webhook = "https://discord.com/api/webhooks/888/leak-test-secret"
         mock_playwright = MagicMock()

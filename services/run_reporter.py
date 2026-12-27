@@ -1,6 +1,7 @@
-"""Per-run diagnostic data model, report-mode policy, Discord webhook, and GitHub summary helpers."""
+"""Per-run diagnostic data model, report-mode policy, Discord webhook, and self-contained HTML summary helpers."""
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import html
 import json
 import logging
 import os
@@ -562,11 +563,12 @@ def build_discord_payload(
     mode_label = redact_text(report.mode_label, extra_secrets=extra_secrets)
     description = (
         f"Completed `{mode_label}` run in **{report.duration_seconds:.2f}s** — "
-        f"**{report.total_jobs}** matching job(s), **{report.new_jobs}** new."
+        f"**{report.total_jobs}** matching job(s), **{report.new_jobs}** new.\n"
+        f"📄 Full diagnostic report attached as `run-summary.html`."
     )
     safe_ci_url = redact_text(ci_url, extra_secrets=extra_secrets) if ci_url else ""
     if safe_ci_url:
-        description += f"\n🔗 [View Workflow Run & Job Summary]({safe_ci_url})"
+        description += f" · [Workflow Run]({safe_ci_url})"
 
     stage_health = (
         "All OK"
@@ -631,12 +633,354 @@ def build_discord_payload(
     return enforce_discord_limits(raw_payload)
 
 
+def _esc_html(value: Any, extra_secrets: Optional[Sequence[str]] = None) -> str:
+    """Redact secrets and HTML-escape dynamic text for safe embedding in run-summary.html."""
+    raw = "" if value is None else str(value)
+    return html.escape(redact_text(raw, extra_secrets=extra_secrets), quote=True)
+
+
+def format_html_run_summary(
+    report: RunDiagnosticReport,
+    extra_secrets: Optional[Sequence[str]] = None,
+    max_log_bytes: int = 384 * 1024,
+) -> str:
+    """Render a self-contained, redacted HTML diagnostic report for Discord attachment."""
+    sev = report.severity
+    if sev == SEVERITY_ERROR:
+        status_label = "Error"
+        accent = "#dc2626"
+        badge_bg = "#fee2e2"
+        badge_fg = "#991b1b"
+        icon = "🚨"
+    elif sev == SEVERITY_DEGRADED:
+        status_label = "Degraded"
+        accent = "#d97706"
+        badge_bg = "#fef3c7"
+        badge_fg = "#92400e"
+        icon = "⚠️"
+    else:
+        status_label = "Healthy"
+        accent = "#16a34a"
+        badge_bg = "#dcfce7"
+        badge_fg = "#166534"
+        icon = "✅"
+
+    egress = (
+        report.egress_summary
+        if report.egress_summary is not None
+        else load_runner_egress_summary()
+    )
+    probe = (
+        report.topjobs_probe
+        if report.topjobs_probe is not None
+        else load_topjobs_probe_result()
+    )
+    ci_url = (
+        report.ci_run_url
+        if report.ci_run_url is not None
+        else build_ci_run_url()
+    )
+    degraded_portals = report.degraded_portals
+    error_lines = _build_error_lines(report, extra_secrets=extra_secrets)
+    sorted_diags = sorted(report.portal_diagnostics, key=lambda d: d.portal_name.lower())
+
+    ci_link_html = ""
+    if ci_url:
+        safe_href = _esc_html(ci_url, extra_secrets=extra_secrets)
+        ci_link_html = (
+            f' · <a href="{safe_href}" target="_blank" rel="noopener noreferrer" '
+            f'style="color:#93c5fd;text-decoration:underline;">Workflow Run</a>'
+        )
+
+    probe_section = ""
+    if probe.available:
+        probe_section = f"""
+        <section class="card">
+            <h2>TopJobs Connectivity Probe</h2>
+            <table>
+                <thead>
+                    <tr><th>IP Family</th><th>Exit Code</th><th>HTTP Status</th><th>Remote IP</th><th>Connect (s)</th></tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td>IPv4</td>
+                        <td><code>{_esc_html(probe.v4_exit, extra_secrets)}</code></td>
+                        <td><code>{_esc_html(probe.v4_http, extra_secrets)}</code></td>
+                        <td><code>{_esc_html(probe.v4_ip, extra_secrets)}</code></td>
+                        <td><code>{_esc_html(probe.v4_connect_s, extra_secrets)}</code></td>
+                    </tr>
+                    <tr>
+                        <td>IPv6</td>
+                        <td><code>{_esc_html(probe.v6_exit, extra_secrets)}</code></td>
+                        <td><code>{_esc_html(probe.v6_http, extra_secrets)}</code></td>
+                        <td><code>{_esc_html(probe.v6_ip, extra_secrets)}</code></td>
+                        <td><code>{_esc_html(probe.v6_connect_s, extra_secrets)}</code></td>
+                    </tr>
+                </tbody>
+            </table>
+        </section>"""
+
+    if error_lines:
+        error_items = "".join(
+            f"<li>{_esc_html(line.lstrip('• ').strip(), extra_secrets)}</li>"
+            for line in error_lines
+        )
+        errors_body = f"<ul>{error_items}</ul>"
+    else:
+        errors_body = '<p class="muted">None</p>'
+
+    if not degraded_portals:
+        degraded_body = '<p class="muted">None — all checked portals healthy.</p>'
+    else:
+        deg_rows: List[str] = []
+        deg_details: List[str] = []
+        for diag in degraded_portals:
+            ed: Optional[ErrorDiagnostic] = getattr(diag, "error_diagnostic", None)
+            http_val = (
+                ed.http_status
+                if ed is not None and ed.http_status is not None
+                else diag.http_status
+            )
+            status_text = f"{diag.status} ({http_val if http_val is not None else 'n/a'})"
+            blocker_text = ed.blocker_class if ed is not None else "other"
+            transport_text = (
+                f"{ed.transport}/{ed.ip_family}" if ed is not None else "n/a"
+            )
+            server_text = ed.server_header if ed is not None else "unknown"
+            endpoint_short = (
+                ed.short_endpoint
+                if ed is not None and ed.short_endpoint != "unknown"
+                else "—"
+            )
+            cause_raw = (
+                ed.summary or ed.raw_error or diag.message
+                if ed is not None
+                else strip_libcurl_boilerplate(diag.message)
+            )
+            cause_text = _truncate_str(cause_raw or "—", ERROR_BODY_PREVIEW_COMPACT_LIMIT, "…")
+            deg_rows.append(
+                f"<tr>"
+                f"<td><strong>{_esc_html(diag.portal_name, extra_secrets)}</strong></td>"
+                f"<td><code>{_esc_html(status_text, extra_secrets)}</code></td>"
+                f"<td><span class=\"tag\">{_esc_html(blocker_text, extra_secrets)}</span></td>"
+                f"<td><code>{_esc_html(transport_text, extra_secrets)}</code></td>"
+                f"<td><code>{_esc_html(server_text, extra_secrets)}</code></td>"
+                f"<td><code>{_esc_html(endpoint_short, extra_secrets)}</code></td>"
+                f"<td>{_esc_html(cause_text, extra_secrets)}</td>"
+                f"</tr>"
+            )
+
+            http_label = f"HTTP {http_val}" if http_val is not None else "HTTP n/a"
+            summary_label = f"{diag.portal_name} — {blocker_text} ({http_label})"
+            if ed is not None:
+                meta_bits: List[str] = []
+                if ed.tenant:
+                    meta_bits.append(f"tenant={ed.tenant}")
+                if ed.phase:
+                    meta_bits.append(f"phase={ed.phase}")
+                if ed.partial_context:
+                    meta_bits.append(f"partial={ed.partial_context}")
+                if ed.elapsed_ms is not None:
+                    meta_bits.append(f"elapsed={ed.elapsed_ms}ms")
+                meta_li = (
+                    f"<li><strong>Context:</strong> <code>{_esc_html(' | '.join(meta_bits), extra_secrets)}</code></li>"
+                    if meta_bits
+                    else ""
+                )
+                headers_json = json.dumps(
+                    {
+                        "key_headers": ed.key_headers,
+                        "redacted_headers": ed.redacted_headers,
+                    },
+                    indent=2,
+                    ensure_ascii=True,
+                    sort_keys=True,
+                )
+                preview = _truncate_str(
+                    ed.body_preview or "", ERROR_BODY_PREVIEW_FULL_LIMIT, "…"
+                ) or "<empty>"
+                deg_details.append(
+                    f"<details>"
+                    f"<summary>{_esc_html(summary_label, extra_secrets)}</summary>"
+                    f"<ul>"
+                    f"<li><strong>Endpoint:</strong> <code>{_esc_html(ed.endpoint, extra_secrets)}</code></li>"
+                    f"<li><strong>Exception:</strong> <code>{_esc_html(ed.exception_type or 'n/a', extra_secrets)}</code> — "
+                    f"{_esc_html(ed.raw_error or ed.summary or '—', extra_secrets)}</li>"
+                    f"{meta_li}"
+                    f"<li><strong>Body Preview:</strong> <code>{_esc_html(preview, extra_secrets)}</code></li>"
+                    f"</ul>"
+                    f"<pre>{_esc_html(headers_json, extra_secrets)}</pre>"
+                    f"</details>"
+                )
+            else:
+                deg_details.append(
+                    f"<details>"
+                    f"<summary>{_esc_html(summary_label, extra_secrets)}</summary>"
+                    f"<p>{_esc_html(strip_libcurl_boilerplate(diag.message) or 'No additional details recorded.', extra_secrets)}</p>"
+                    f"</details>"
+                )
+
+        degraded_body = (
+            "<table><thead><tr>"
+            "<th>Portal</th><th>Status</th><th>Blocker Class</th><th>Transport / IP</th>"
+            "<th>Server</th><th>Endpoint</th><th>Short Cause</th>"
+            "</tr></thead><tbody>"
+            + "".join(deg_rows)
+            + "</tbody></table>"
+            + '<div class="details-list">'
+            + "".join(deg_details)
+            + "</div>"
+        )
+
+    if not sorted_diags:
+        all_portals_body = '<p class="muted">No portal diagnostics recorded.</p>'
+    else:
+        portal_rows = []
+        for diag in sorted_diags:
+            http_val = str(diag.http_status) if diag.http_status is not None else "n/a"
+            portal_rows.append(
+                f"<tr>"
+                f"<td>{_esc_html(diag.portal_name, extra_secrets)}</td>"
+                f"<td><code>{_esc_html(diag.status, extra_secrets)}</code></td>"
+                f"<td>{_esc_html(http_val, extra_secrets)}</td>"
+                f"<td>{diag.raw_count}</td>"
+                f"<td>{diag.total_matched}</td>"
+                f"<td>{diag.matched_internships}</td>"
+                f"<td>{diag.matched_entry_level}</td>"
+                f"<td>{diag.detail_fetches_used}</td>"
+                f"<td>{_esc_html(diag.message or '—', extra_secrets)}</td>"
+                f"</tr>"
+            )
+        all_portals_body = (
+            "<table><thead><tr>"
+            "<th>Portal</th><th>Status</th><th>HTTP</th><th>Raw</th><th>Matched</th>"
+            "<th>Intern</th><th>Entry</th><th>Details</th><th>Note</th>"
+            "</tr></thead><tbody>"
+            + "".join(portal_rows)
+            + "</tbody></table>"
+        )
+
+    log_bytes = truncate_log_attachment(
+        report.run_log,
+        max_bytes=max_log_bytes,
+        extra_secrets=extra_secrets,
+    )
+    log_section = ""
+    if log_bytes:
+        log_text = log_bytes.decode("utf-8", errors="replace")
+        log_section = f"""
+        <section class="card">
+            <details>
+                <summary><strong>Full Run Log (redacted)</strong></summary>
+                <pre class="log-pre">{_esc_html(log_text, extra_secrets)}</pre>
+            </details>
+        </section>"""
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Scraper Run Summary — {_esc_html(status_label, extra_secrets)}</title>
+<style>
+  :root {{ color-scheme: light dark; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 20px; background: #0f172a; color: #e2e8f0; line-height: 1.5; }}
+  .wrap {{ max-width: 1120px; margin: 0 auto; }}
+  .hero {{ background: #1e293b; border-left: 6px solid {accent}; border-radius: 10px; padding: 18px 22px; margin-bottom: 18px; }}
+  .hero h1 {{ margin: 0 0 6px; font-size: 20px; }}
+  .badge {{ display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: {badge_bg}; color: {badge_fg}; vertical-align: middle; margin-left: 8px; }}
+  .sub {{ font-size: 13px; color: #94a3b8; }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 18px; }}
+  .metric {{ background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px 14px; }}
+  .metric .k {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #94a3b8; }}
+  .metric .v {{ font-size: 15px; font-weight: 600; margin-top: 4px; word-break: break-word; }}
+  .card {{ background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; overflow-x: auto; }}
+  .card h2 {{ margin: 0 0 12px; font-size: 16px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+  th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid #334155; vertical-align: top; }}
+  th {{ color: #94a3b8; font-weight: 600; white-space: nowrap; }}
+  code {{ background: #0f172a; padding: 1px 5px; border-radius: 4px; font-size: 12px; word-break: break-word; }}
+  .tag {{ display: inline-block; background: #334155; color: #f8fafc; padding: 2px 7px; border-radius: 5px; font-size: 12px; font-family: ui-monospace, monospace; }}
+  details {{ background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px 12px; margin-top: 10px; }}
+  summary {{ cursor: pointer; font-weight: 600; }}
+  pre {{ background: #020617; color: #cbd5e1; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; margin: 8px 0 0; white-space: pre-wrap; word-break: break-word; }}
+  .log-pre {{ max-height: 480px; overflow-y: auto; }}
+  .muted {{ color: #94a3b8; margin: 0; font-size: 13px; }}
+  ul {{ margin: 6px 0 0; padding-left: 20px; font-size: 13px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hero">
+    <h1>{icon} Internship Scraper Run Summary <span class="badge">{_esc_html(status_label, extra_secrets)}</span></h1>
+    <div class="sub">
+      {_esc_html(_format_utc(report.started_at), extra_secrets)} → {_esc_html(_format_utc(report.ended_at), extra_secrets)}
+      · Trigger/Mode: <code>{_esc_html(report.mode_label, extra_secrets)}</code>{ci_link_html}
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="metric"><div class="k">Duration</div><div class="v">{report.duration_seconds:.2f}s</div></div>
+    <div class="metric"><div class="k">Matching Jobs</div><div class="v">{report.total_jobs} total / {report.new_jobs} new</div></div>
+    <div class="metric"><div class="k">Portals Checked</div><div class="v">{len(report.portal_diagnostics)} ({len(degraded_portals)} degraded)</div></div>
+    <div class="metric"><div class="k">Stage Health</div><div class="v">history={report.history_ok}, weekly={report.weekly_ok}, trend={report.trend_ok}</div></div>
+    <div class="metric"><div class="k">Runner Egress</div><div class="v">{_esc_html(egress.format_compact(), extra_secrets)}</div></div>
+  </div>
+  {probe_section}
+  <section class="card">
+    <h2>Errors / Exceptions</h2>
+    {errors_body}
+  </section>
+
+  <section class="card">
+    <h2>Degraded Portals</h2>
+    {degraded_body}
+  </section>
+
+  <section class="card">
+    <h2>Per-Portal Diagnostics</h2>
+    {all_portals_body}
+  </section>
+  {log_section}
+</div>
+</body>
+</html>
+"""
+
+
+def encode_html_summary_attachment(
+    report: RunDiagnosticReport,
+    max_bytes: int = MAX_ATTACHMENT_BYTES,
+    extra_secrets: Optional[Sequence[str]] = None,
+) -> bytes:
+    """Encode redacted self-contained run-summary.html bounded safely under Discord limits."""
+    log_budget = max(0, max_bytes - 128 * 1024)
+    html_doc = format_html_run_summary(
+        report,
+        extra_secrets=extra_secrets,
+        max_log_bytes=log_budget,
+    )
+    encoded = html_doc.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return encoded
+    # Retry with minimal log budget if tables alone are large
+    minimal_doc = format_html_run_summary(
+        report,
+        extra_secrets=extra_secrets,
+        max_log_bytes=0,
+    )
+    minimal_encoded = minimal_doc.encode("utf-8")
+    if len(minimal_encoded) <= max_bytes:
+        return minimal_encoded
+    return minimal_encoded[:max_bytes].decode("utf-8", errors="ignore").encode("utf-8")
+
+
 def send_discord_run_report(
     report: RunDiagnosticReport,
     webhook_url: Optional[str] = None,
     timeout: int = 15,
 ) -> bool:
-    """Post per-run diagnostic embed and optional redacted run-report.log to Discord."""
+    """Post per-run diagnostic embed with self-contained run-summary.html attachment to Discord."""
     raw_url = (
         webhook_url
         if webhook_url is not None
@@ -649,30 +993,23 @@ def send_discord_run_report(
 
     try:
         payload = build_discord_payload(report, extra_secrets=[resolved_url])
-        attachment_bytes = truncate_log_attachment(
-            report.run_log,
+        html_bytes = encode_html_summary_attachment(
+            report,
             extra_secrets=[resolved_url],
         )
 
-        if attachment_bytes:
-            response = requests.post(
-                resolved_url,
-                data={"payload_json": json.dumps(payload)},
-                files={
-                    "files[0]": (
-                        "run-report.log",
-                        attachment_bytes,
-                        "text/plain; charset=utf-8",
-                    )
-                },
-                timeout=timeout,
-            )
-        else:
-            response = requests.post(
-                resolved_url,
-                json=payload,
-                timeout=timeout,
-            )
+        response = requests.post(
+            resolved_url,
+            data={"payload_json": json.dumps(payload)},
+            files={
+                "files[0]": (
+                    "run-summary.html",
+                    html_bytes,
+                    "text/html; charset=utf-8",
+                )
+            },
+            timeout=timeout,
+        )
 
         status_code = getattr(response, "status_code", 0)
         if isinstance(status_code, int) and 200 <= status_code < 300:
