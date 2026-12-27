@@ -11,6 +11,8 @@ from scrapers.base import (
     STATUS_NETWORK_ERROR,
     STATUS_RATE_LIMITED,
     BaseScraper,
+    ErrorDiagnostic,
+    build_error_diagnostic,
     extract_html_detail_text,
 )
 from models.job import Job
@@ -138,6 +140,8 @@ class LinkedInScraper(BaseScraper):
         any_success = False
         rate_limited_queries = 0
         consecutive_429 = 0
+        last_search_429_diag: Optional[ErrorDiagnostic] = None
+        last_detail_429_diag: Optional[ErrorDiagnostic] = None
 
         headers = http_client.sanitize_headers({
             **DEFAULT_HEADERS,
@@ -150,14 +154,27 @@ class LinkedInScraper(BaseScraper):
         for idx, query in enumerate(self.queries):
             if idx > 0 and self.request_delay > 0:
                 time.sleep(self.request_delay + random.uniform(0.0, 1.5))
+            req_start = time.monotonic()
+            response = None
             try:
                 response = self._fetch_query(session, query)
+                elapsed_ms = int((time.monotonic() - req_start) * 1000)
                 if response is None:
                     continue
 
                 if response.status_code == 429:
                     rate_limited_queries += 1
                     consecutive_429 += 1
+                    last_search_429_diag = build_error_diagnostic(
+                        portal_name=self.name,
+                        error_category=STATUS_RATE_LIMITED,
+                        response=response,
+                        url=self.SEARCH_API_URL,
+                        http_status=429,
+                        ip_family="default",
+                        elapsed_ms=elapsed_ms,
+                        phase="search",
+                    )
                     if consecutive_429 >= 2:
                         self.logger.warning(
                             "LinkedIn sustained HTTP 429 throttling detected; stopping remaining queries."
@@ -166,7 +183,7 @@ class LinkedInScraper(BaseScraper):
                     continue
 
                 consecutive_429 = 0
-                response.raise_for_status()
+                self.raise_for_status(response, url=self.SEARCH_API_URL)
                 any_success = True
                 listing_html = response.text if isinstance(response.text, str) else ""
 
@@ -236,13 +253,31 @@ class LinkedInScraper(BaseScraper):
                     )
 
             except http_client.RequestException as e:
+                elapsed_ms = int((time.monotonic() - req_start) * 1000)
                 self.logger.warning(f"LinkedIn request failed for query '{query}': {e}")
                 if not any_success and rate_limited_queries == 0:
-                    self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
+                    self.record_error_diagnostic(
+                        STATUS_NETWORK_ERROR,
+                        response=getattr(e, "response", None) or response,
+                        exc=e,
+                        url=self.SEARCH_API_URL,
+                        ip_family="default",
+                        elapsed_ms=elapsed_ms,
+                        phase="search",
+                    )
             except Exception as e:
+                elapsed_ms = int((time.monotonic() - req_start) * 1000)
                 self.logger.error(f"LinkedIn parsing error for query '{query}': {e}")
                 if not any_success and rate_limited_queries == 0:
-                    self.set_diagnostic_status(STATUS_NETWORK_ERROR, str(e))
+                    self.record_error_diagnostic(
+                        STATUS_NETWORK_ERROR,
+                        response=getattr(e, "response", None) or response,
+                        exc=e,
+                        url=self.SEARCH_API_URL,
+                        ip_family="default",
+                        elapsed_ms=elapsed_ms,
+                        phase="parse",
+                    )
 
         pending_candidates.sort(key=lambda item: item[0])
         detail_rate_limited = False
@@ -264,6 +299,7 @@ class LinkedInScraper(BaseScraper):
                     )
                     if self._last_detail_http_status == 429:
                         detail_rate_limited = True
+                        last_detail_429_diag = self._last_detail_diagnostic
                         self.logger.warning(
                             "LinkedIn detail endpoint returned HTTP 429; falling back immediately to card snippets."
                         )
@@ -286,13 +322,34 @@ class LinkedInScraper(BaseScraper):
                 diag.record_skip(self.classify_skip_reason(title, details=details))
 
         if rate_limited_queries > 0 or diag.detail_429_count > 1:
+            partial_ctx = (
+                f"{rate_limited_queries}/{len(self.queries)} search, {diag.detail_429_count} detail"
+            )
+            msg = (
+                f"HTTP 429 on {rate_limited_queries}/{len(self.queries)} search query(ies), "
+                f"{diag.detail_429_count} detail request(s)."
+            )
+            chosen_diag = (
+                last_search_429_diag
+                or last_detail_429_diag
+                or build_error_diagnostic(
+                    portal_name=self.name,
+                    error_category=STATUS_RATE_LIMITED,
+                    url=self.SEARCH_API_URL,
+                    http_status=429,
+                    ip_family="default",
+                    phase="search" if rate_limited_queries > 0 else "detail",
+                    partial_context=partial_ctx,
+                    note=msg,
+                )
+            )
+            chosen_diag.error_category = STATUS_RATE_LIMITED
+            chosen_diag.partial_context = partial_ctx
             self.set_diagnostic_status(
                 STATUS_RATE_LIMITED,
-                (
-                    f"HTTP 429 on {rate_limited_queries}/{len(self.queries)} search query(ies), "
-                    f"{diag.detail_429_count} detail request(s)."
-                ),
+                msg,
                 http_status=429,
+                error_diagnostic=chosen_diag,
             )
         elif diag.detail_429_count == 1:
             note = (

@@ -11,7 +11,15 @@ from config import settings
 from config.settings import DEFAULT_HEADERS
 from models.job import ALERT_TYPE_ENTRY_LEVEL, ALERT_TYPE_INTERNSHIP, Job
 from scrapers import http_client
-from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper
+from scrapers.base import (
+    IPV4_CURL_OPTIONS,
+    STATUS_BLOCKED,
+    STATUS_NETWORK_ERROR,
+    STATUS_RATE_LIMITED,
+    BaseScraper,
+    build_error_diagnostic,
+    log_http_403_diagnostic,
+)
 from utils.matcher import (
     assess_experience_eligibility,
     classify_job_with_basis,
@@ -82,6 +90,10 @@ class TopJobsScraper(BaseScraper):
     ALL_FA_LABELS = ALL_FA_LABELS
     CATEGORY_URLS = [FA_URL_TEMPLATE.format(fa=fa) for fa in DEFAULT_FA_CODES]
     MIN_DETAIL_TEXT_CHARS = 120
+    IPV4_CURL_OPTIONS = IPV4_CURL_OPTIONS
+    DEFAULT_CONNECT_TIMEOUT = 10
+    DEFAULT_READ_TIMEOUT = 20
+    DEFAULT_DETAIL_READ_TIMEOUT = 15
 
     _CHROME_TAGS = (
         "script",
@@ -169,10 +181,23 @@ class TopJobsScraper(BaseScraper):
         enable_itt: Optional[bool] = None,
         max_detail_fetches: Optional[int] = None,
         image_text_extractor: Optional[Callable[[str], str]] = None,
+        connect_timeout: Optional[int] = None,
+        read_timeout: Optional[int] = None,
     ):
         super().__init__("TopJobs", max_detail_fetches=max_detail_fetches)
         self.enable_itt = self._resolve_enable_itt(enable_itt)
         self.image_text_extractor = image_text_extractor
+        self.connect_timeout = self._resolve_timeout_setting(
+            connect_timeout, "TOPJOBS_CONNECT_TIMEOUT", settings.TOPJOBS_CONNECT_TIMEOUT
+        )
+        self.read_timeout = self._resolve_timeout_setting(
+            read_timeout, "TOPJOBS_READ_TIMEOUT", settings.TOPJOBS_READ_TIMEOUT
+        )
+        self.request_timeout: Tuple[int, int] = (self.connect_timeout, self.read_timeout)
+        self.detail_timeout: Tuple[int, int] = (
+            self.connect_timeout,
+            min(self.read_timeout, self.DEFAULT_DETAIL_READ_TIMEOUT),
+        )
         self.active_fa_codes: Tuple[str, ...] = (
             DEFAULT_FA_CODES + OPTIONAL_FA_CODES if self.enable_itt else DEFAULT_FA_CODES
         )
@@ -180,6 +205,24 @@ class TopJobsScraper(BaseScraper):
             FA_URL_TEMPLATE.format(fa=fa) for fa in self.active_fa_codes
         ]
         self.last_telemetry: Dict[str, Any] = self._empty_telemetry()
+
+    @staticmethod
+    def _resolve_timeout_setting(
+        explicit: Optional[int],
+        env_key: str,
+        default_value: int,
+    ) -> int:
+        if explicit is not None and explicit > 0:
+            return int(explicit)
+        raw = (os.getenv(env_key, "") or "").strip()
+        if raw:
+            try:
+                parsed = int(raw)
+                if parsed > 0:
+                    return parsed
+            except ValueError:
+                pass
+        return int(default_value) if default_value > 0 else 10
 
     @staticmethod
     def _resolve_enable_itt(enable_itt: Optional[bool]) -> bool:
@@ -328,24 +371,43 @@ class TopJobsScraper(BaseScraper):
         self,
         url: str,
         listing_html: str = "",
-        timeout: int = 15,
+        timeout: Optional[Any] = None,
         max_429_retries: int = 2,
         backoff_delays: Tuple[float, ...] = (5.0, 15.0),
     ) -> str:
-        """Fetch raw HTML for a TopJobs detail page while reusing BaseScraper 429/header hygiene."""
+        """Fetch raw HTML for a TopJobs detail page with IPv4 enforcement, split timeout, and 429 hygiene."""
         self._last_detail_http_status = None
+        self._last_detail_diagnostic = None
         self.last_diagnostic.detail_fetches_used += 1
         req_headers = http_client.sanitize_headers(DEFAULT_HEADERS)
+        req_timeout = timeout if timeout is not None else self.detail_timeout
 
         for attempt in range(max_429_retries + 1):
+            attempt_start = time.monotonic()
             try:
-                response = http_client.get(url, headers=req_headers, timeout=timeout)
+                response = http_client.get(
+                    url,
+                    headers=req_headers,
+                    timeout=req_timeout,
+                    curl_options=self.IPV4_CURL_OPTIONS,
+                )
+                elapsed_ms = int((time.monotonic() - attempt_start) * 1000)
                 raw_status = getattr(response, "status_code", 200)
                 status_code = raw_status if isinstance(raw_status, int) else 200
                 self._last_detail_http_status = status_code
 
                 if status_code == 429:
                     self.last_diagnostic.record_detail_429()
+                    self._last_detail_diagnostic = build_error_diagnostic(
+                        portal_name=self.name,
+                        error_category=STATUS_RATE_LIMITED,
+                        response=response,
+                        url=url,
+                        http_status=429,
+                        ip_family="ipv4",
+                        elapsed_ms=elapsed_ms,
+                        phase="detail",
+                    )
                     if self.is_cloudflare_challenge(response) or attempt >= max_429_retries:
                         self.logger.warning(f"{self.name} detail request returned HTTP 429 for {url}")
                         return ""
@@ -368,6 +430,23 @@ class TopJobsScraper(BaseScraper):
                     continue
 
                 if status_code >= 400:
+                    if status_code == 403:
+                        log_http_403_diagnostic(
+                            source=self.name,
+                            response=response,
+                            url=url,
+                            target_logger=self.logger,
+                        )
+                    self._last_detail_diagnostic = build_error_diagnostic(
+                        portal_name=self.name,
+                        error_category=STATUS_BLOCKED if status_code == 403 else STATUS_NETWORK_ERROR,
+                        response=response,
+                        url=url,
+                        http_status=status_code,
+                        ip_family="ipv4",
+                        elapsed_ms=elapsed_ms,
+                        phase="detail",
+                    )
                     self.logger.warning(
                         f"{self.name} detail request returned HTTP {status_code} for {url}"
                     )
@@ -380,8 +459,27 @@ class TopJobsScraper(BaseScraper):
                     return ""
                 return raw_text
             except Exception as exc:
+                elapsed_ms = int((time.monotonic() - attempt_start) * 1000)
                 resp = getattr(exc, "response", None)
                 exc_status = getattr(resp, "status_code", None)
+                if exc_status == 403:
+                    log_http_403_diagnostic(
+                        source=self.name,
+                        response=resp,
+                        url=url,
+                        target_logger=self.logger,
+                    )
+                self._last_detail_diagnostic = build_error_diagnostic(
+                    portal_name=self.name,
+                    error_category=STATUS_RATE_LIMITED if exc_status == 429 else STATUS_NETWORK_ERROR,
+                    response=resp,
+                    exc=exc,
+                    url=url,
+                    http_status=exc_status if isinstance(exc_status, int) else None,
+                    ip_family="ipv4",
+                    elapsed_ms=elapsed_ms,
+                    phase="detail",
+                )
                 if exc_status == 429:
                     self._last_detail_http_status = 429
                     self.last_diagnostic.record_detail_429()
@@ -464,15 +562,26 @@ class TopJobsScraper(BaseScraper):
         candidates_by_key: Dict[str, TopJobsCandidate] = {}
         any_success = False
         last_error = ""
+        last_exc: Optional[BaseException] = None
+        last_resp: Any = None
+        last_url: Optional[str] = None
+        last_elapsed_ms: Optional[int] = None
         order_counter = 0
 
         # Phase 1: Fetch all enabled IT functional areas with per-category error isolation
         for fa_code in self.active_fa_codes:
             category_url = FA_URL_TEMPLATE.format(fa=fa_code)
+            req_start = time.monotonic()
+            response = None
             try:
-                response = http_client.get(category_url, headers=DEFAULT_HEADERS, timeout=30)
+                response = http_client.get(
+                    category_url,
+                    headers=DEFAULT_HEADERS,
+                    timeout=self.request_timeout,
+                    curl_options=self.IPV4_CURL_OPTIONS,
+                )
                 diag.http_status = response.status_code
-                response.raise_for_status()
+                self.raise_for_status(response, url=category_url)
                 any_success = True
                 listing_html = response.text if isinstance(response.text, str) else ""
                 soup = BeautifulSoup(listing_html, "html.parser")
@@ -525,14 +634,30 @@ class TopJobsScraper(BaseScraper):
                     order_counter += 1
 
             except http_client.RequestException as exc:
+                last_elapsed_ms = int((time.monotonic() - req_start) * 1000)
                 self.logger.error(f"TopJobs scrape failed for FA={fa_code} ({category_url}): {exc}")
                 last_error = str(exc)
+                last_exc = exc
+                last_resp = getattr(exc, "response", None) or response
+                last_url = category_url
             except Exception as exc:
+                last_elapsed_ms = int((time.monotonic() - req_start) * 1000)
                 self.logger.error(f"TopJobs parsing error for FA={fa_code} ({category_url}): {exc}")
                 last_error = str(exc)
+                last_exc = exc
+                last_resp = getattr(exc, "response", None) or response
+                last_url = category_url
 
-        if not any_success and last_error:
-            self.set_diagnostic_status(STATUS_NETWORK_ERROR, last_error)
+        if not any_success and (last_exc is not None or last_error):
+            self.record_error_diagnostic(
+                STATUS_NETWORK_ERROR,
+                response=last_resp,
+                exc=last_exc,
+                url=last_url,
+                ip_family="ipv4",
+                elapsed_ms=last_elapsed_ms,
+                phase="listing",
+            )
 
         telemetry["deduplicated_count"] = len(candidates_by_key)
 

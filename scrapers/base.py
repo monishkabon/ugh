@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import ipaddress
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from bs4 import BeautifulSoup
+from curl_cffi.const import CurlIpResolve, CurlOpt
 
 from config.settings import DEFAULT_HEADERS, DEFAULT_MAX_DETAIL_FETCHES as SETTINGS_MAX_DETAIL_FETCHES
 from models.job import ALERT_TYPE_ENTRY_LEVEL, Job
@@ -40,6 +42,7 @@ STATUS_BLOCKED = "blocked"
 STATUS_LAYOUT_MISMATCH = "layout_mismatch"
 STATUS_API_ERROR = "api_error"
 STATUS_NETWORK_ERROR = "network_error"
+STATUS_PARSE_ERROR = "parse_error"
 
 DEGRADED_STATUSES = frozenset({
     STATUS_RATE_LIMITED,
@@ -47,9 +50,81 @@ DEGRADED_STATUSES = frozenset({
     STATUS_LAYOUT_MISMATCH,
     STATUS_API_ERROR,
     STATUS_NETWORK_ERROR,
+    STATUS_PARSE_ERROR,
 })
 
+IPV4_CURL_OPTIONS: Dict[Any, int] = {CurlOpt.IPRESOLVE: int(CurlIpResolve.V4)}
+
 HTTP_403_BODY_PREVIEW_LIMIT = 300
+ERROR_BODY_PREVIEW_FULL_LIMIT = 300
+ERROR_BODY_PREVIEW_COMPACT_LIMIT = 200
+
+KEY_DIAGNOSTIC_HEADERS: Tuple[str, ...] = (
+    "server",
+    "cf-mitigated",
+    "cf-ray",
+    "retry-after",
+    "content-type",
+    "x-amzn-errortype",
+    "x-cache",
+    "via",
+    "location",
+)
+
+BLOCKER_CLOUDFLARE_CHALLENGE = "cloudflare_challenge"
+BLOCKER_CLOUDFLARE_WAF = "cloudflare_waf"
+BLOCKER_AWS_ELB_WAF = "aws_elb_waf"
+BLOCKER_ORIGIN_NGINX = "origin_nginx"
+BLOCKER_RATE_LIMIT = "rate_limit"
+BLOCKER_HTTP_4XX = "http_4xx"
+BLOCKER_HTTP_5XX = "http_5xx"
+BLOCKER_CONNECT_TIMEOUT = "connect_timeout"
+BLOCKER_READ_TIMEOUT = "read_timeout"
+BLOCKER_DNS_ERROR = "dns_error"
+BLOCKER_TLS_ERROR = "tls_error"
+BLOCKER_CONNECTION_ERROR = "connection_error"
+BLOCKER_OTHER = "other"
+
+ALL_BLOCKER_CLASSES = frozenset({
+    BLOCKER_CLOUDFLARE_CHALLENGE,
+    BLOCKER_CLOUDFLARE_WAF,
+    BLOCKER_AWS_ELB_WAF,
+    BLOCKER_ORIGIN_NGINX,
+    BLOCKER_RATE_LIMIT,
+    BLOCKER_HTTP_4XX,
+    BLOCKER_HTTP_5XX,
+    BLOCKER_CONNECT_TIMEOUT,
+    BLOCKER_READ_TIMEOUT,
+    BLOCKER_DNS_ERROR,
+    BLOCKER_TLS_ERROR,
+    BLOCKER_CONNECTION_ERROR,
+    BLOCKER_OTHER,
+})
+
+_CLOUDFLARE_CHALLENGE_MARKERS: Tuple[str, ...] = (
+    "just a moment",
+    "attention required",
+    "cf-browser-verification",
+    "challenge-platform",
+    "checking your browser before accessing",
+    "enable javascript and cookies to continue",
+    "verify you are human",
+    "managed challenge",
+)
+
+_LIBCURL_HELP_URL_RE = re.compile(
+    r"\s*\(?\s*See\s+https?://curl\.se/libcurl/c/libcurl-errors\.html[^\r\n)]*\)?",
+    re.IGNORECASE,
+)
+_MINIMAL_HTTP_ERROR_RE = re.compile(
+    r"^(?:HTTP\s+Error\s+\d{3}|HTTP\s+\d{3}|\d{3}\s+(?:Client|Server)\s+Error|\d{3})\s*:?\s*$",
+    re.IGNORECASE,
+)
+_HTML_SCRIPT_STYLE_RE = re.compile(
+    r"<(script|style|noscript)\b[^>]*>.*?</\1>",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 RUNNER_EGRESS_ENV_VARS: Tuple[Tuple[str, str], ...] = (
     ("ip", "RUNNER_EGRESS_IP"),
@@ -264,11 +339,10 @@ def _serialize_headers_for_log(headers: Any) -> str:
     return json.dumps(sanitized, ensure_ascii=True)
 
 
-def _extract_body_preview(
-    response: Any,
-    max_chars: int = HTTP_403_BODY_PREVIEW_LIMIT,
-) -> Tuple[str, int, bool]:
-    """Safely extract, normalize, redact, and bound a response body preview."""
+def _decode_response_body(response: Any) -> str:
+    """Safely decode response body text or bytes without leaking mocks or raising."""
+    if response is None:
+        return ""
     decoded: Optional[str] = None
     try:
         raw_text = getattr(response, "text", None)
@@ -288,7 +362,15 @@ def _extract_body_preview(
                 decoded = ""
         except Exception:
             decoded = ""
+    return decoded or ""
 
+
+def _extract_body_preview(
+    response: Any,
+    max_chars: int = HTTP_403_BODY_PREVIEW_LIMIT,
+) -> Tuple[str, int, bool]:
+    """Safely extract, normalize, redact, and bound a response body preview."""
+    decoded = _decode_response_body(response)
     normalized = redact_text(_sanitize_inline_text(decoded))
     body_len = len(normalized)
     if body_len == 0:
@@ -297,6 +379,311 @@ def _extract_body_preview(
     limit = max(0, int(max_chars))
     truncated = body_len > limit
     return normalized[:limit], body_len, truncated
+
+
+def _strip_html_to_text(raw: str) -> str:
+    """Strip scripts, styles, and HTML markup to plain single-line text safely."""
+    if not raw:
+        return ""
+    if "<" not in raw or ">" not in raw:
+        return raw
+    try:
+        soup = BeautifulSoup(raw, "html.parser")
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+        return soup.get_text(" ", strip=True)
+    except Exception:
+        no_scripts = _HTML_SCRIPT_STYLE_RE.sub(" ", raw)
+        return _HTML_TAG_RE.sub(" ", no_scripts)
+
+
+def _extract_clean_body_preview(
+    response: Any,
+    max_chars: int = ERROR_BODY_PREVIEW_FULL_LIMIT,
+) -> Tuple[str, int, bool]:
+    """Decode, strip HTML/scripts, collapse whitespace, redact secrets, and bound preview."""
+    decoded = _decode_response_body(response)
+    if not decoded:
+        return "", 0, False
+    stripped = _strip_html_to_text(decoded)
+    normalized = redact_text(_sanitize_inline_text(stripped))
+    body_len = len(normalized)
+    if body_len == 0:
+        return "", 0, False
+    limit = max(0, int(max_chars))
+    return normalized[:limit], body_len, body_len > limit
+
+
+def mask_ip_address(ip: Any) -> str:
+    """Mask host portion of IPv4 (last octet -> x) or IPv6 (trailing groups -> ::xxxx)."""
+    if not isinstance(ip, str):
+        return "unknown"
+    cleaned = ip.strip()
+    if not cleaned or cleaned.lower() == "unknown":
+        return "unknown"
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0].strip()
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return "unknown"
+    if isinstance(addr, ipaddress.IPv4Address):
+        octets = str(addr).split(".")
+        return f"{octets[0]}.{octets[1]}.{octets[2]}.x"
+    groups = [f"{int(g, 16):x}" for g in addr.exploded.split(":")[:3]]
+    return f"{':'.join(groups)}::xxxx"
+
+
+def strip_libcurl_boilerplate(text: Any) -> str:
+    """Strip verbose libcurl help URLs, normalize whitespace, and redact secrets."""
+    if text is None:
+        return ""
+    raw = str(text)
+    if not raw.strip():
+        return ""
+    cleaned = _LIBCURL_HELP_URL_RE.sub("", raw)
+    cleaned = _sanitize_inline_text(cleaned).strip()
+    return redact_text(cleaned)
+
+
+def _is_minimal_http_error(message: str, status: Optional[int]) -> bool:
+    """Return True when an HTTP error string carries no diagnostic value beyond the status code."""
+    cleaned = (message or "").strip()
+    if not cleaned:
+        return True
+    if _MINIMAL_HTTP_ERROR_RE.match(cleaned):
+        return True
+    if status is not None and cleaned.lower() in (
+        f"http {status}",
+        f"http error {status}",
+        f"http error {status}:",
+        f"{status}",
+    ):
+        return True
+    return False
+
+
+def _short_endpoint(sanitized_url: str) -> str:
+    """Format a sanitized URL concisely as host/path for compact reporting."""
+    if not sanitized_url or sanitized_url == "unknown":
+        return "unknown"
+    try:
+        parsed = urllib.parse.urlsplit(sanitized_url)
+        host = parsed.netloc
+        path = parsed.path or "/"
+        if host:
+            return f"{host}{path}"
+    except Exception:
+        pass
+    return sanitized_url
+
+
+def _extract_key_and_redacted_headers(
+    headers: Any,
+) -> Tuple[Dict[str, str], Dict[str, Any]]:
+    """Extract diagnostic key headers and a full redacted header map safely."""
+    pairs = _iter_header_pairs(headers)
+    if not pairs:
+        return {}, {}
+
+    key_headers: Dict[str, str] = {}
+    redacted_headers: Dict[str, Any] = {}
+    key_set = set(KEY_DIAGNOSTIC_HEADERS)
+
+    for key, val in pairs:
+        try:
+            key_str = _sanitize_inline_text(key) or "<empty>"
+            lower = key_str.lower()
+            if _is_sensitive_header(key_str):
+                val_str = "[REDACTED]"
+            elif lower == "location" and isinstance(val, str) and val.strip():
+                val_str = _sanitize_url_for_log(val)
+            else:
+                val_str = redact_text(_sanitize_inline_text("" if val is None else val))
+
+            if key_str in redacted_headers:
+                existing = redacted_headers[key_str]
+                if isinstance(existing, list):
+                    existing.append(val_str)
+                else:
+                    redacted_headers[key_str] = [existing, val_str]
+            else:
+                redacted_headers[key_str] = val_str
+
+            if lower in key_set and val_str:
+                if lower in key_headers:
+                    key_headers[lower] = f"{key_headers[lower]}, {val_str}"
+                else:
+                    key_headers[lower] = val_str
+        except Exception:
+            continue
+
+    return key_headers, redacted_headers
+
+
+def _has_cloudflare_challenge_marker(headers: Any, body_text: str = "") -> bool:
+    """Return True when response headers or body match Cloudflare managed challenge signatures."""
+    pairs = _iter_header_pairs(headers)
+    if pairs:
+        for key, val in pairs:
+            try:
+                if str(key).strip().lower() == "cf-mitigated":
+                    if isinstance(val, str) and "challenge" in val.strip().lower():
+                        return True
+            except Exception:
+                continue
+    if body_text:
+        lower_body = body_text.lower()
+        if any(marker in lower_body for marker in _CLOUDFLARE_CHALLENGE_MARKERS):
+            return True
+    return False
+
+
+def classify_blocker(
+    http_status: Optional[int] = None,
+    headers: Any = None,
+    body_text: str = "",
+    exc: Optional[BaseException] = None,
+    raw_error: str = "",
+) -> str:
+    """Deterministically classify a failure into one of the 13 blocker_class tags."""
+    status = (
+        http_status
+        if isinstance(http_status, int) and not isinstance(http_status, bool)
+        else None
+    )
+    key_headers, _ = _extract_key_and_redacted_headers(headers)
+    server_lower = (key_headers.get("server") or "").strip().lower()
+
+    if status is not None:
+        if status in (403, 429):
+            if _has_cloudflare_challenge_marker(headers, body_text):
+                return BLOCKER_CLOUDFLARE_CHALLENGE
+            if "cloudflare" in server_lower:
+                return BLOCKER_CLOUDFLARE_WAF
+        if status == 403:
+            if "awselb" in server_lower or "x-amzn-errortype" in key_headers:
+                return BLOCKER_AWS_ELB_WAF
+            if "nginx" in server_lower:
+                return BLOCKER_ORIGIN_NGINX
+        if status == 429:
+            return BLOCKER_RATE_LIMIT
+        if 400 <= status <= 499:
+            return BLOCKER_HTTP_4XX
+        if 500 <= status <= 599:
+            return BLOCKER_HTTP_5XX
+
+    exc_type_names = (
+        " ".join(cls.__name__.lower() for cls in type(exc).__mro__)
+        if exc is not None
+        else ""
+    )
+    msg_parts = [raw_error or ""]
+    if exc is not None:
+        try:
+            msg_parts.append(str(exc))
+        except Exception:
+            pass
+    msg_lower = " ".join(msg_parts).lower()
+
+    has_timeout_signal = (
+        "curl: (28)" in msg_lower
+        or "timed out" in msg_lower
+        or "timeout" in msg_lower
+    )
+    connect_timeout_markers = (
+        "connection timed out",
+        "connect timeout",
+        "connect() timed out",
+        "ssl connection timeout",
+        "connecting to",
+        "failed to connect",
+    )
+    if "connecttimeout" in exc_type_names or (
+        has_timeout_signal and any(m in msg_lower for m in connect_timeout_markers)
+    ):
+        return BLOCKER_CONNECT_TIMEOUT
+
+    if (
+        "readtimeout" in exc_type_names
+        or "timeout" in exc_type_names
+        or has_timeout_signal
+        or "operation timed out" in msg_lower
+    ):
+        return BLOCKER_READ_TIMEOUT
+
+    dns_markers = (
+        "curl: (6)",
+        "could not resolve host",
+        "couldn't resolve host",
+        "name or service not known",
+        "nodename nor servname",
+        "temporary failure in name resolution",
+        "getaddrinfo failed",
+        "dns error",
+        "dns lookup",
+    )
+    if (
+        "gaierror" in exc_type_names
+        or "dns" in exc_type_names
+        or any(m in msg_lower for m in dns_markers)
+    ):
+        return BLOCKER_DNS_ERROR
+
+    tls_markers = (
+        "curl: (35)",
+        "curl: (51)",
+        "curl: (58)",
+        "curl: (59)",
+        "curl: (60)",
+        "ssl connect error",
+        "ssl certificate",
+        "certificate verify failed",
+        "tls handshake",
+        "ssl handshake",
+        "tlsv1",
+        "sslv3",
+        "ssl error",
+        "tls error",
+    )
+    if (
+        "ssl" in exc_type_names
+        or "tls" in exc_type_names
+        or any(m in msg_lower for m in tls_markers)
+    ):
+        return BLOCKER_TLS_ERROR
+
+    conn_markers = (
+        "curl: (7)",
+        "curl: (52)",
+        "curl: (55)",
+        "curl: (56)",
+        "failed to connect",
+        "couldn't connect",
+        "connection refused",
+        "connection reset",
+        "empty reply from server",
+        "remote end closed",
+        "host unreachable",
+        "network is unreachable",
+        "connection aborted",
+        "connectionerror",
+    )
+    if (
+        any(
+            t in exc_type_names
+            for t in (
+                "connectionerror",
+                "connectionreseterror",
+                "connectionrefusederror",
+                "brokenpipeerror",
+            )
+        )
+        or any(m in msg_lower for m in conn_markers)
+    ):
+        return BLOCKER_CONNECTION_ERROR
+
+    return BLOCKER_OTHER
 
 
 def _get_runner_egress_context() -> str:
@@ -362,6 +749,214 @@ def log_http_403_diagnostic(
 
 
 @dataclass
+class ErrorDiagnostic:
+    """Unified, redacted structured diagnostic payload for a degraded or failed portal."""
+
+    portal_name: str
+    error_category: str
+    blocker_class: str = BLOCKER_OTHER
+    http_status: Optional[int] = None
+    transport: str = "curl_cffi"
+    ip_family: str = "unknown"
+    endpoint: str = "unknown"
+    server_header: str = "unknown"
+    key_headers: Dict[str, str] = field(default_factory=dict)
+    redacted_headers: Dict[str, Any] = field(default_factory=dict)
+    body_preview: str = ""
+    body_len: int = 0
+    body_truncated: bool = False
+    exception_type: str = ""
+    raw_error: str = ""
+    summary: str = ""
+    elapsed_ms: Optional[int] = None
+    partial_context: str = ""
+    tenant: str = ""
+    phase: str = ""
+
+    @property
+    def short_endpoint(self) -> str:
+        return _short_endpoint(self.endpoint)
+
+    def compact_preview(self, max_chars: int = ERROR_BODY_PREVIEW_COMPACT_LIMIT) -> str:
+        text = self.body_preview or ""
+        if not text or max_chars <= 0:
+            return ""
+        if len(text) <= max_chars:
+            return text
+        if max_chars <= 1:
+            return text[:max_chars]
+        return text[: max_chars - 1].rstrip() + "…"
+
+    def format_log_suffix(self) -> str:
+        parts = [f"blocker={self.blocker_class}"]
+        if self.server_header and self.server_header != "unknown":
+            parts.append(f"server={self.server_header}")
+        if self.ip_family and self.ip_family != "unknown":
+            parts.append(f"ip_family={self.ip_family}")
+        if self.elapsed_ms is not None:
+            parts.append(f"elapsed_ms={self.elapsed_ms}")
+        if self.partial_context:
+            parts.append(f"partial={self.partial_context}")
+        return " ".join(parts)
+
+
+def build_error_diagnostic(
+    portal_name: str,
+    error_category: str,
+    response: Any = None,
+    exc: Optional[BaseException] = None,
+    url: Optional[str] = None,
+    http_status: Optional[int] = None,
+    transport: str = "curl_cffi",
+    ip_family: str = "unknown",
+    elapsed_ms: Optional[int] = None,
+    partial_context: str = "",
+    tenant: str = "",
+    phase: str = "",
+    note: str = "",
+) -> ErrorDiagnostic:
+    """Build a fail-safe, redacted ErrorDiagnostic from HTTP responses and/or exceptions."""
+    try:
+        source_label = redact_text(_sanitize_inline_text(portal_name)) if portal_name else "unknown"
+        category = redact_text(_sanitize_inline_text(error_category)) if error_category else STATUS_NETWORK_ERROR
+        resp = response if response is not None else getattr(exc, "response", None)
+
+        resolved_status: Optional[int] = None
+        if isinstance(http_status, int) and not isinstance(http_status, bool):
+            resolved_status = http_status
+        else:
+            raw_status = getattr(resp, "status_code", None)
+            if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+                resolved_status = raw_status
+
+        target_url = url
+        if not isinstance(target_url, str) or not target_url.strip():
+            resp_url = getattr(resp, "url", None)
+            target_url = resp_url if isinstance(resp_url, str) and resp_url.strip() else "unknown"
+        sanitized_endpoint = _sanitize_url_for_log(target_url)
+
+        headers = getattr(resp, "headers", None) if resp is not None else None
+        key_headers, redacted_headers = _extract_key_and_redacted_headers(headers)
+        raw_server = _extract_server_header(headers) if resp is not None else "missing"
+        server_header = "unknown" if not raw_server or raw_server == "missing" else raw_server
+
+        raw_body = _decode_response_body(resp)[:8192] if resp is not None else ""
+        body_preview, body_len, body_truncated = _extract_clean_body_preview(
+            resp, max_chars=ERROR_BODY_PREVIEW_FULL_LIMIT
+        )
+
+        exc_type = type(exc).__name__ if exc is not None else ""
+        raw_error = (
+            strip_libcurl_boilerplate(str(exc))
+            if exc is not None
+            else strip_libcurl_boilerplate(note)
+        )
+
+        blocker_class = classify_blocker(
+            http_status=resolved_status,
+            headers=headers,
+            body_text=f"{raw_body} {body_preview}",
+            exc=exc,
+            raw_error=raw_error,
+        )
+
+        clean_note = strip_libcurl_boilerplate(note) if note else ""
+        clean_partial = redact_text(_sanitize_inline_text(partial_context)) if partial_context else ""
+        clean_tenant = redact_text(_sanitize_inline_text(tenant)) if tenant else ""
+        clean_phase = redact_text(_sanitize_inline_text(phase)) if phase else ""
+        clean_transport = redact_text(_sanitize_inline_text(transport)) if transport else "curl_cffi"
+        clean_ip_family = (
+            ip_family if ip_family in ("ipv4", "default", "unknown") else "unknown"
+        )
+        clean_elapsed = (
+            max(0, int(round(elapsed_ms)))
+            if isinstance(elapsed_ms, (int, float)) and not isinstance(elapsed_ms, bool)
+            else None
+        )
+
+        short_ep = _short_endpoint(sanitized_endpoint)
+        summary_parts: List[str] = []
+        if clean_note and not _is_minimal_http_error(clean_note, resolved_status):
+            summary_parts.append(clean_note)
+            if blocker_class != BLOCKER_OTHER and blocker_class not in clean_note.lower():
+                summary_parts.append(f"[{blocker_class}]")
+            if key_headers.get("retry-after") and "retry-after" not in clean_note.lower():
+                summary_parts.append(f"retry-after={key_headers['retry-after']}")
+        elif resolved_status is not None and _is_minimal_http_error(raw_error, resolved_status):
+            head = f"HTTP {resolved_status} {blocker_class}"
+            if server_header != "unknown":
+                head += f" via {server_header}"
+            if short_ep != "unknown":
+                head += f" at {short_ep}"
+            summary_parts.append(head)
+            if key_headers.get("cf-mitigated"):
+                summary_parts.append(f"cf-mitigated={key_headers['cf-mitigated']}")
+            if key_headers.get("retry-after"):
+                summary_parts.append(f"retry-after={key_headers['retry-after']}")
+            if body_preview:
+                snippet = (
+                    body_preview[:140].rstrip() + "…"
+                    if len(body_preview) > 140
+                    else body_preview
+                )
+                summary_parts.append(f"— {snippet}")
+        elif raw_error:
+            if blocker_class in (BLOCKER_CONNECT_TIMEOUT, BLOCKER_READ_TIMEOUT):
+                meta = [blocker_class]
+                if clean_ip_family != "unknown":
+                    meta.append(clean_ip_family)
+                if clean_elapsed is not None:
+                    meta.append(f"{clean_elapsed}ms")
+                head = f"{' / '.join(meta)}"
+                if short_ep != "unknown":
+                    head += f" at {short_ep}"
+                summary_parts.append(f"{head}: {raw_error}")
+            else:
+                summary_parts.append(raw_error)
+                if key_headers.get("retry-after") and "retry-after" not in raw_error.lower():
+                    summary_parts.append(f"(retry-after={key_headers['retry-after']})")
+        else:
+            head = blocker_class
+            if resolved_status is not None:
+                head = f"HTTP {resolved_status} {blocker_class}"
+            if short_ep != "unknown":
+                head += f" at {short_ep}"
+            summary_parts.append(head)
+
+        summary = redact_text(" ".join(p for p in summary_parts if p).strip())
+
+        return ErrorDiagnostic(
+            portal_name=source_label or "unknown",
+            error_category=category,
+            blocker_class=blocker_class,
+            http_status=resolved_status,
+            transport=clean_transport,
+            ip_family=clean_ip_family,
+            endpoint=sanitized_endpoint,
+            server_header=server_header,
+            key_headers=key_headers,
+            redacted_headers=redacted_headers,
+            body_preview=body_preview,
+            body_len=body_len,
+            body_truncated=body_truncated,
+            exception_type=exc_type,
+            raw_error=raw_error,
+            summary=summary,
+            elapsed_ms=clean_elapsed,
+            partial_context=clean_partial,
+            tenant=clean_tenant,
+            phase=clean_phase,
+        )
+    except Exception:
+        return ErrorDiagnostic(
+            portal_name=str(portal_name or "unknown"),
+            error_category=str(error_category or STATUS_NETWORK_ERROR),
+            blocker_class=BLOCKER_OTHER,
+            summary=redact_text(strip_libcurl_boilerplate(note or (str(exc) if exc else ""))),
+        )
+
+
+@dataclass
 class PortalDiagnostic:
     """Structured per-portal execution diagnostic recorded during a scrape run."""
 
@@ -376,6 +971,7 @@ class PortalDiagnostic:
     matched_entry_level: int = 0
     skip_reasons: Dict[str, int] = field(default_factory=dict)
     message: str = ""
+    error_diagnostic: Optional[ErrorDiagnostic] = None
 
     def record_skip(self, reason: str, count: int = 1) -> None:
         if not reason or count <= 0:
@@ -409,12 +1005,17 @@ class PortalDiagnostic:
             f"{k}={v}" for k, v in sorted(self.skip_reasons.items()) if v > 0
         ) or "none"
         detail_429_part = f" detail_429={self.detail_429_count}" if self.detail_429_count > 0 else ""
+        err_part = (
+            f" | {self.error_diagnostic.format_log_suffix()}"
+            if self.error_diagnostic is not None
+            else ""
+        )
         msg_part = f" | note={self.message}" if self.message else ""
         return (
             f"[{self.status}] {self.portal_name}: {http_part} raw={self.raw_count} "
             f"matched={self.total_matched} (intern={self.matched_internships}, entry={self.matched_entry_level}) "
             f"details={self.detail_fetches_used} capped={self.detail_fetches_skipped_cap}"
-            f"{detail_429_part} skipped=[{skips}]{msg_part}"
+            f"{detail_429_part} skipped=[{skips}]{err_part}{msg_part}"
         )
 
 
@@ -493,9 +1094,12 @@ class BaseScraper(ABC):
         self.logger = logging.getLogger(f"scraper.{self.name}")
         self.last_diagnostic = PortalDiagnostic(portal_name=self.name)
         self._last_detail_http_status: Optional[int] = None
+        self._last_detail_diagnostic: Optional[ErrorDiagnostic] = None
 
     def reset_diagnostic(self) -> PortalDiagnostic:
         self.last_diagnostic = PortalDiagnostic(portal_name=self.name)
+        self._last_detail_http_status = None
+        self._last_detail_diagnostic = None
         return self.last_diagnostic
 
     def set_diagnostic_status(
@@ -503,12 +1107,58 @@ class BaseScraper(ABC):
         status: str,
         message: str = "",
         http_status: Optional[int] = None,
+        error_diagnostic: Optional[ErrorDiagnostic] = None,
     ) -> None:
         self.last_diagnostic.status = status
         if message:
             self.last_diagnostic.message = message
         if http_status is not None:
             self.last_diagnostic.http_status = http_status
+        if error_diagnostic is not None:
+            self.last_diagnostic.error_diagnostic = error_diagnostic
+            if not self.last_diagnostic.message and error_diagnostic.summary:
+                self.last_diagnostic.message = error_diagnostic.summary
+            if self.last_diagnostic.http_status is None and error_diagnostic.http_status is not None:
+                self.last_diagnostic.http_status = error_diagnostic.http_status
+
+    def record_error_diagnostic(
+        self,
+        status: str,
+        response: Any = None,
+        exc: Optional[BaseException] = None,
+        url: Optional[str] = None,
+        http_status: Optional[int] = None,
+        transport: str = "curl_cffi",
+        ip_family: str = "default",
+        elapsed_ms: Optional[int] = None,
+        partial_context: str = "",
+        tenant: str = "",
+        phase: str = "",
+        note: str = "",
+    ) -> ErrorDiagnostic:
+        """Build and attach a structured ErrorDiagnostic to self.last_diagnostic."""
+        err_diag = build_error_diagnostic(
+            portal_name=self.name,
+            error_category=status,
+            response=response,
+            exc=exc,
+            url=url,
+            http_status=http_status,
+            transport=transport,
+            ip_family=ip_family,
+            elapsed_ms=elapsed_ms,
+            partial_context=partial_context,
+            tenant=tenant,
+            phase=phase,
+            note=note,
+        )
+        self.set_diagnostic_status(
+            status,
+            message=note or err_diag.summary,
+            http_status=err_diag.http_status if http_status is None else http_status,
+            error_diagnostic=err_diag,
+        )
+        return err_diag
 
     def finalize_diagnostic(self, empty_confirmed: bool = False, note: str = "") -> PortalDiagnostic:
         diag = self.last_diagnostic
@@ -627,12 +1277,18 @@ class BaseScraper(ABC):
 
     @staticmethod
     def is_cloudflare_challenge(response: Any) -> bool:
-        """Return True when response headers indicate an active Cloudflare mitigation challenge."""
-        headers = getattr(response, "headers", None)
-        if headers is None or not hasattr(headers, "get"):
+        """Return True when response headers or 403/429 body indicate a Cloudflare challenge."""
+        if response is None:
             return False
-        cf_mitigated = headers.get("Cf-Mitigated")
-        return isinstance(cf_mitigated, str) and cf_mitigated.strip().lower() == "challenge"
+        headers = getattr(response, "headers", None)
+        if _has_cloudflare_challenge_marker(headers, ""):
+            return True
+        raw_status = getattr(response, "status_code", None)
+        if isinstance(raw_status, int) and not isinstance(raw_status, bool) and raw_status in (403, 429):
+            body_text = _decode_response_body(response)[:8192]
+            if body_text and _has_cloudflare_challenge_marker(None, body_text):
+                return True
+        return False
 
     def raise_for_status(self, response: Any, url: Optional[str] = None) -> None:
         """Log HTTP 403 diagnostic context before delegating to response.raise_for_status()."""
@@ -658,6 +1314,7 @@ class BaseScraper(ABC):
     ) -> str:
         """Fetch and extract detail text for a candidate posting with bounded 429 backoff."""
         self._last_detail_http_status = None
+        self._last_detail_diagnostic = None
         self.last_diagnostic.detail_fetches_used += 1
         req_headers = http_client.sanitize_headers(
             headers if headers is not None else DEFAULT_HEADERS
@@ -665,18 +1322,30 @@ class BaseScraper(ABC):
 
         for attempt in range(max_429_retries + 1):
             logged_403 = False
+            attempt_start = time.monotonic()
             try:
                 response = (
                     session.get(url, headers=req_headers, timeout=timeout)
                     if session is not None
                     else http_client.get(url, headers=req_headers, timeout=timeout)
                 )
+                elapsed_ms = int((time.monotonic() - attempt_start) * 1000)
                 raw_status = getattr(response, "status_code", 200)
                 status_code = raw_status if isinstance(raw_status, int) else 200
                 self._last_detail_http_status = status_code
 
                 if status_code == 429:
                     self.last_diagnostic.record_detail_429()
+                    self._last_detail_diagnostic = build_error_diagnostic(
+                        portal_name=self.name,
+                        error_category=STATUS_RATE_LIMITED,
+                        response=response,
+                        url=url,
+                        http_status=429,
+                        ip_family="default",
+                        elapsed_ms=elapsed_ms,
+                        phase="detail",
+                    )
                     if on_429 is not None:
                         on_429()
                     if self.is_cloudflare_challenge(response) or attempt >= max_429_retries:
@@ -711,6 +1380,16 @@ class BaseScraper(ABC):
                             target_logger=self.logger,
                         )
                         logged_403 = True
+                    self._last_detail_diagnostic = build_error_diagnostic(
+                        portal_name=self.name,
+                        error_category=STATUS_BLOCKED if status_code == 403 else STATUS_NETWORK_ERROR,
+                        response=response,
+                        url=url,
+                        http_status=status_code,
+                        ip_family="default",
+                        elapsed_ms=elapsed_ms,
+                        phase="detail",
+                    )
                     self.logger.warning(
                         f"{self.name} detail request returned HTTP {status_code} for {url}"
                     )
@@ -726,6 +1405,7 @@ class BaseScraper(ABC):
                     return ""
                 return extract_html_detail_text(raw_text)
             except Exception as exc:
+                elapsed_ms = int((time.monotonic() - attempt_start) * 1000)
                 resp = getattr(exc, "response", None)
                 exc_status = getattr(resp, "status_code", None)
                 if exc_status == 403 and not logged_403:
@@ -735,6 +1415,17 @@ class BaseScraper(ABC):
                         url=url,
                         target_logger=self.logger,
                     )
+                self._last_detail_diagnostic = build_error_diagnostic(
+                    portal_name=self.name,
+                    error_category=STATUS_RATE_LIMITED if exc_status == 429 else STATUS_NETWORK_ERROR,
+                    response=resp,
+                    exc=exc,
+                    url=url,
+                    http_status=exc_status if isinstance(exc_status, int) else None,
+                    ip_family="default",
+                    elapsed_ms=elapsed_ms,
+                    phase="detail",
+                )
                 if exc_status == 429:
                     self._last_detail_http_status = 429
                     self.last_diagnostic.record_detail_429()
