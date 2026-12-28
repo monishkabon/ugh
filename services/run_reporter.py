@@ -335,14 +335,78 @@ def compute_embed_total_chars(embed: Dict[str, Any]) -> int:
     return total
 
 
+def compute_payload_embeds_total_chars(payload: Dict[str, Any]) -> int:
+    """Compute combined character count across all embeds in a Discord webhook payload."""
+    return sum(compute_embed_total_chars(e) for e in (payload.get("embeds") or []))
+
+
+def _shrink_embed_by(embed: Dict[str, Any], excess: int) -> bool:
+    """Shrink one embed deterministically to reduce its character count; return True if shrunk."""
+    if excess <= 0:
+        return False
+    desc = str(embed.get("description", "") or "")
+    fields = embed.get("fields") or []
+    footer_text = str((embed.get("footer") or {}).get("text", "") or "")
+
+    if len(desc) > 128:
+        target_len = max(128, len(desc) - excess - 20)
+        if desc.startswith("```") and desc.endswith("```"):
+            inner_budget = max(64, target_len - 16)
+            body = desc[3:-3].strip("\n")
+            lines = body.splitlines()
+            lang = ""
+            if lines and lines[0].isalpha():
+                lang = lines[0]
+                lines = lines[1:]
+            kept: List[str] = []
+            used = 0
+            for idx, ln in enumerate(lines):
+                rem = len(lines) - idx - 1
+                reserve = len(f"\n... (+{rem} more)") if rem > 0 else 0
+                sep = 1 if kept else 0
+                if used + sep + len(ln) <= inner_budget - reserve:
+                    kept.append(ln)
+                    used += sep + len(ln)
+                else:
+                    omitted = len(lines) - len(kept)
+                    kept.append(f"... (+{omitted} more)")
+                    break
+            header = f"```{lang}\n" if lang else "```\n"
+            embed["description"] = header + "\n".join(kept) + "\n```"
+        else:
+            embed["description"] = _truncate_str(desc, target_len)
+        return True
+
+    shrinkable = [f for f in fields if len(f["value"]) > 48]
+    if shrinkable:
+        longest = max(shrinkable, key=lambda f: len(f["value"]))
+        target_len = max(48, len(longest["value"]) - excess - 20)
+        longest["value"] = _truncate_str(longest["value"], target_len)
+        return True
+
+    if len(footer_text) > 48:
+        target_len = max(48, len(footer_text) - excess - 20)
+        embed["footer"]["text"] = _truncate_str(footer_text, target_len)
+        return True
+
+    if fields:
+        fields.pop()
+        return True
+
+    if desc:
+        embed["description"] = _truncate_str(desc, max(0, len(desc) - excess))
+        return True
+    return False
+
+
 def enforce_discord_limits(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Deterministically enforce Discord content, per-field, and 6000-char embed limits."""
+    """Deterministically enforce Discord content, per-field, and combined 6000-char embed limits."""
     result: Dict[str, Any] = {}
     if "content" in payload and payload["content"] is not None:
         result["content"] = _truncate_str(str(payload["content"]), DISCORD_MAX_CONTENT_LEN)
 
     bounded_embeds: List[Dict[str, Any]] = []
-    for raw_embed in payload.get("embeds") or []:
+    for raw_embed in (payload.get("embeds") or [])[:10]:
         embed: Dict[str, Any] = dict(raw_embed)
         if "title" in embed and embed["title"] is not None:
             embed["title"] = _truncate_str(str(embed["title"]), DISCORD_MAX_TITLE_LEN)
@@ -375,37 +439,26 @@ def enforce_discord_limits(payload: Dict[str, Any]) -> Dict[str, Any]:
             embed["fields"] = bounded_fields
 
         while compute_embed_total_chars(embed) > DISCORD_MAX_EMBED_TOTAL:
-            excess = compute_embed_total_chars(embed) - DISCORD_MAX_EMBED_TOTAL
-            desc = str(embed.get("description", "") or "")
-            fields = embed.get("fields") or []
-            footer_text = str((embed.get("footer") or {}).get("text", "") or "")
-
-            if len(desc) > 128:
-                target_len = max(128, len(desc) - excess - 20)
-                embed["description"] = _truncate_str(desc, target_len)
-                continue
-
-            shrinkable = [f for f in fields if len(f["value"]) > 48]
-            if shrinkable:
-                longest = max(shrinkable, key=lambda f: len(f["value"]))
-                target_len = max(48, len(longest["value"]) - excess - 20)
-                longest["value"] = _truncate_str(longest["value"], target_len)
-                continue
-
-            if len(footer_text) > 48:
-                target_len = max(48, len(footer_text) - excess - 20)
-                embed["footer"]["text"] = _truncate_str(footer_text, target_len)
-                continue
-
-            if fields:
-                fields.pop()
-                continue
-
-            if desc:
-                embed["description"] = _truncate_str(desc, max(0, len(desc) - excess))
-            break
+            before = compute_embed_total_chars(embed)
+            if not _shrink_embed_by(embed, before - DISCORD_MAX_EMBED_TOTAL):
+                break
+            if compute_embed_total_chars(embed) >= before:
+                break
 
         bounded_embeds.append(embed)
+
+    # Enforce Discord's combined 6000-char limit across all embeds in the message.
+    while sum(compute_embed_total_chars(e) for e in bounded_embeds) > DISCORD_MAX_EMBED_TOTAL:
+        total_before = sum(compute_embed_total_chars(e) for e in bounded_embeds)
+        excess = total_before - DISCORD_MAX_EMBED_TOTAL
+        largest = max(bounded_embeds, key=compute_embed_total_chars)
+        if not _shrink_embed_by(largest, excess) or (
+            sum(compute_embed_total_chars(e) for e in bounded_embeds) >= total_before
+        ):
+            if len(bounded_embeds) > 1:
+                bounded_embeds.pop()
+                continue
+            break
 
     result["embeds"] = bounded_embeds
     return result
@@ -530,11 +583,92 @@ def _build_degraded_lines(
     ]
 
 
+_COMPACT_STATUS_LABELS: Dict[str, str] = {
+    "ok": "OK",
+    "empty_confirmed": "EMPT",
+    "skipped": "SKIP",
+    "rate_limited": "429",
+    "blocked": "403",
+    "layout_mismatch": "LAY",
+    "api_error": "API",
+    "network_error": "NET",
+    "parse_error": "ERR",
+}
+
+
+def _format_discord_probe_table(
+    probe: TopJobsProbeResult,
+    extra_secrets: Optional[Sequence[str]] = None,
+) -> str:
+    """Format TopJobs IPv4/IPv6 connectivity probe as a compact monospace table."""
+    def _cell(val: str, width: int) -> str:
+        clean = redact_text((val or "unknown").replace("```", "` ` `"), extra_secrets=extra_secrets)
+        if len(clean) > width:
+            return clean[: max(1, width - 1)] + "…"
+        return clean.ljust(width)
+
+    lines = [
+        "Fam  Exit HTTP Remote IP       Conn(s)",
+        "---- ---- ---- --------------- -------",
+        (
+            f"IPv4 {_cell(probe.v4_exit, 4)} {_cell(probe.v4_http, 4)} "
+            f"{_cell(probe.v4_ip, 15)} {_cell(probe.v4_connect_s, 7)}"
+        ),
+        (
+            f"IPv6 {_cell(probe.v6_exit, 4)} {_cell(probe.v6_http, 4)} "
+            f"{_cell(probe.v6_ip, 15)} {_cell(probe.v6_connect_s, 7)}"
+        ),
+    ]
+    return "```text\n" + "\n".join(lines) + "\n```"
+
+
+def _format_discord_portal_table(
+    diagnostics: Sequence[PortalDiagnostic],
+    extra_secrets: Optional[Sequence[str]] = None,
+    max_chars: int = DISCORD_MAX_DESC_LEN,
+) -> str:
+    """Format all checked portals into an aligned monospace table for a Discord embed."""
+    sorted_diags = sorted(diagnostics, key=lambda d: d.portal_name.lower())
+    if not sorted_diags:
+        return ""
+
+    name_w = 18
+    header = f"{'Portal':<{name_w}} {'St':<4} {'HTTP':<4} {'Raw':>3} {'Mat':>3} {'Det':>3}"
+    sep = f"{'-' * name_w} {'-' * 4} {'-' * 4} {'-' * 3} {'-' * 3} {'-' * 3}"
+    rows: List[str] = []
+    for diag in sorted_diags:
+        raw_name = redact_text(diag.portal_name, extra_secrets=extra_secrets).replace("```", "")
+        name_cell = raw_name if len(raw_name) <= name_w else raw_name[: name_w - 1] + "…"
+        st_cell = _COMPACT_STATUS_LABELS.get(diag.status, diag.status[:4].upper())
+        http_cell = str(diag.http_status) if diag.http_status is not None else "n/a"
+        rows.append(
+            f"{name_cell:<{name_w}} {st_cell:<4} {http_cell:<4} "
+            f"{diag.raw_count:>3} {diag.total_matched:>3} {diag.detail_fetches_used:>3}"
+        )
+
+    wrapper_overhead = len("```text\n") + len("\n```")
+    budget = max(120, max_chars - wrapper_overhead)
+    kept = [header, sep]
+    used = len(header) + 1 + len(sep)
+    for idx, row in enumerate(rows):
+        rem = len(rows) - idx - 1
+        reserve = len(f"\n... (+{rem} more)") if rem > 0 else 0
+        if used + 1 + len(row) <= budget - reserve:
+            kept.append(row)
+            used += 1 + len(row)
+        else:
+            omitted = len(rows) - idx
+            kept.append(f"... (+{omitted} more)")
+            break
+
+    return "```text\n" + "\n".join(kept) + "\n```"
+
+
 def build_discord_payload(
     report: RunDiagnosticReport,
     extra_secrets: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Build a color-coded, redacted, size-bounded Discord webhook embed payload."""
+    """Build a color-coded, redacted, size-bounded Discord webhook embed payload with inline tables."""
     sev = report.severity
     if sev == SEVERITY_ERROR:
         color = DISCORD_COLOR_ERROR
@@ -554,21 +688,18 @@ def build_discord_payload(
         if report.egress_summary is not None
         else load_runner_egress_summary()
     )
-    ci_url = (
-        report.ci_run_url
-        if report.ci_run_url is not None
-        else build_ci_run_url()
+    probe = (
+        report.topjobs_probe
+        if report.topjobs_probe is not None
+        else load_topjobs_probe_result()
     )
 
     mode_label = redact_text(report.mode_label, extra_secrets=extra_secrets)
     description = (
         f"Completed `{mode_label}` run in **{report.duration_seconds:.2f}s** — "
         f"**{report.total_jobs}** matching job(s), **{report.new_jobs}** new.\n"
-        f"📄 Full diagnostic report attached as `run-summary.html`."
+        f"📄 Full interactive report attached as `run-summary.html`."
     )
-    safe_ci_url = redact_text(ci_url, extra_secrets=extra_secrets) if ci_url else ""
-    if safe_ci_url:
-        description += f" · [Workflow Run]({safe_ci_url})"
 
     stage_health = (
         "All OK"
@@ -604,6 +735,15 @@ def build_discord_payload(
             }
         )
 
+    if probe.available:
+        fields.append(
+            {
+                "name": "TopJobs Connectivity Probe",
+                "value": _format_discord_probe_table(probe, extra_secrets=extra_secrets),
+                "inline": False,
+            }
+        )
+
     fields.extend(
         [
             {
@@ -619,17 +759,29 @@ def build_discord_payload(
         ]
     )
 
-    embed: Dict[str, Any] = {
+    summary_embed: Dict[str, Any] = {
         "title": title,
         "description": description,
         "color": color,
         "fields": fields,
         "footer": {"text": f"Ended {_format_utc(report.ended_at)}"},
     }
-    if safe_ci_url:
-        embed["url"] = safe_ci_url
 
-    raw_payload: Dict[str, Any] = {"embeds": [embed]}
+    embeds: List[Dict[str, Any]] = [summary_embed]
+    if report.portal_diagnostics:
+        table_block = _format_discord_portal_table(
+            report.portal_diagnostics,
+            extra_secrets=extra_secrets,
+        )
+        embeds.append(
+            {
+                "title": f"📋 Per-Portal Diagnostics ({len(report.portal_diagnostics)})",
+                "description": table_block,
+                "color": color,
+            }
+        )
+
+    raw_payload: Dict[str, Any] = {"embeds": embeds}
     return enforce_discord_limits(raw_payload)
 
 
@@ -675,22 +827,11 @@ def format_html_run_summary(
         if report.topjobs_probe is not None
         else load_topjobs_probe_result()
     )
-    ci_url = (
-        report.ci_run_url
-        if report.ci_run_url is not None
-        else build_ci_run_url()
-    )
     degraded_portals = report.degraded_portals
     error_lines = _build_error_lines(report, extra_secrets=extra_secrets)
     sorted_diags = sorted(report.portal_diagnostics, key=lambda d: d.portal_name.lower())
 
     ci_link_html = ""
-    if ci_url:
-        safe_href = _esc_html(ci_url, extra_secrets=extra_secrets)
-        ci_link_html = (
-            f' · <a href="{safe_href}" target="_blank" rel="noopener noreferrer" '
-            f'style="color:#93c5fd;text-decoration:underline;">Workflow Run</a>'
-        )
 
     probe_section = ""
     if probe.available:
