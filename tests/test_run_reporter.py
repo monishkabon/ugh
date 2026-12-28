@@ -32,6 +32,7 @@ from services.run_reporter import (
     RunErrorRecord,
     build_discord_payload,
     compute_embed_total_chars,
+    compute_payload_embeds_total_chars,
     encode_html_summary_attachment,
     enforce_discord_limits,
     format_html_run_summary,
@@ -146,11 +147,12 @@ class TestRunReporter(unittest.TestCase):
         if "content" in payload and payload["content"] is not None:
             self.assertLessEqual(len(payload["content"]), DISCORD_MAX_CONTENT_LEN)
 
-        embed = payload["embeds"][0]
-        self.assertLessEqual(len(embed.get("description", "")), DISCORD_MAX_DESC_LEN)
-        for fld in embed.get("fields", []):
-            self.assertLessEqual(len(fld["value"]), DISCORD_MAX_FIELD_VALUE_LEN)
-        self.assertLessEqual(compute_embed_total_chars(embed), DISCORD_MAX_EMBED_TOTAL)
+        for emb in payload["embeds"]:
+            self.assertLessEqual(len(emb.get("description", "")), DISCORD_MAX_DESC_LEN)
+            for fld in emb.get("fields", []):
+                self.assertLessEqual(len(fld["value"]), DISCORD_MAX_FIELD_VALUE_LEN)
+            self.assertLessEqual(compute_embed_total_chars(emb), DISCORD_MAX_EMBED_TOTAL)
+        self.assertLessEqual(compute_payload_embeds_total_chars(payload), DISCORD_MAX_EMBED_TOTAL)
 
         # Also stress-test enforce_discord_limits with extreme content + description + 25 max-size fields
         oversized = {

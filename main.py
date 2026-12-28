@@ -27,7 +27,6 @@ from services.run_reporter import (
     VALID_REPORT_MODES,
     RunDiagnosticReport,
     RunErrorRecord,
-    build_ci_run_url,
     detect_run_trigger,
     load_runner_egress_summary,
     load_topjobs_probe_result,
@@ -303,7 +302,6 @@ def run_scraper(
                 run_log=captured_log,
                 egress_summary=load_runner_egress_summary(),
                 topjobs_probe=load_topjobs_probe_result(),
-                ci_run_url=build_ci_run_url(),
             )
             _dispatch_run_reports(
                 dry_report,
@@ -465,7 +463,6 @@ def run_scraper(
             run_log=captured_log,
             egress_summary=load_runner_egress_summary(),
             topjobs_probe=load_topjobs_probe_result(),
-            ci_run_url=build_ci_run_url(),
         )
         _dispatch_run_reports(
             final_report,

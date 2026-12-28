@@ -753,14 +753,30 @@ class TestMultiChannelReporting(unittest.TestCase):
             self.assertNotIn("20.115.10.42", fbytes.decode("utf-8"))
 
         embed = payload["embeds"][0]
-        self.assertEqual(embed["url"], "https://github.com/owner/job-scraper/actions/runs/987654321")
-        self.assertIn("https://github.com/owner/job-scraper/actions/runs/987654321", embed["description"])
+        self.assertNotIn("url", embed)
+        self.assertNotIn("github.com/owner/job-scraper/actions/runs", embed["description"])
+        self.assertNotIn("github.com/owner/job-scraper/actions/runs", html_report)
         fields = {f["name"]: f["value"] for f in embed["fields"]}
         self.assertIn("Runner Egress", fields)
         self.assertIn("US/Virginia", fields["Runner Egress"])
         self.assertIn("AS8075 Microsoft Corporation", fields["Runner Egress"])
         self.assertIn("20.115.10.x", fields["Runner Egress"])
         self.assertNotIn("20.115.10.42", json.dumps(payload))
+
+        self.assertIn("TopJobs Connectivity Probe", fields)
+        self.assertIn("IPv4", fields["TopJobs Connectivity Probe"])
+        self.assertIn("122.255.1.10", fields["TopJobs Connectivity Probe"])
+        self.assertIn("IPv6", fields["TopJobs Connectivity Probe"])
+
+        # Second embed renders inline monospace per-portal table directly in Discord
+        self.assertEqual(len(payload["embeds"]), 2)
+        table_embed = payload["embeds"][1]
+        self.assertIn("Per-Portal Diagnostics (4)", table_embed["title"])
+        self.assertIn("```text", table_embed["description"])
+        self.assertIn("WSO2", table_embed["description"])
+        self.assertIn("HNB", table_embed["description"])
+        self.assertIn("LinkedIn", table_embed["description"])
+        self.assertIn("TopJobs", table_embed["description"])
 
         degraded_val = fields["Degraded Portals"]
         self.assertIn("HNB", degraded_val)
@@ -783,6 +799,7 @@ class TestMultiChannelReporting(unittest.TestCase):
             DISCORD_MAX_FIELD_VALUE_LEN,
             build_discord_payload,
             compute_embed_total_chars,
+            compute_payload_embeds_total_chars,
             format_html_run_summary,
         )
 
@@ -819,10 +836,12 @@ class TestMultiChannelReporting(unittest.TestCase):
             payload = build_discord_payload(report, extra_secrets=[webhook])
             html_out = format_html_run_summary(report, extra_secrets=[webhook])
 
+        for emb in payload["embeds"]:
+            for fld in emb.get("fields", []):
+                self.assertLessEqual(len(fld["value"]), DISCORD_MAX_FIELD_VALUE_LEN)
+            self.assertLessEqual(compute_embed_total_chars(emb), DISCORD_MAX_EMBED_TOTAL)
+        self.assertLessEqual(compute_payload_embeds_total_chars(payload), DISCORD_MAX_EMBED_TOTAL)
         embed = payload["embeds"][0]
-        for fld in embed["fields"]:
-            self.assertLessEqual(len(fld["value"]), DISCORD_MAX_FIELD_VALUE_LEN)
-        self.assertLessEqual(compute_embed_total_chars(embed), DISCORD_MAX_EMBED_TOTAL)
         fields = {f["name"]: f["value"] for f in embed["fields"]}
         self.assertIn("more)", fields["Degraded Portals"])
         self.assertNotIn(webhook, json.dumps(payload))
@@ -953,7 +972,7 @@ class TestMultiChannelReporting(unittest.TestCase):
             self.assertTrue(rep.topjobs_probe.available)
             self.assertEqual(rep.topjobs_probe.v4_exit, "0")
             self.assertEqual(rep.topjobs_probe.v6_exit, "28")
-            self.assertEqual(rep.ci_run_url, "https://github.com/owner/repo/actions/runs/123456")
+            self.assertIsNone(rep.ci_run_url)
         finally:
             for p in patches:
                 p.stop()
