@@ -32,8 +32,11 @@ from scrapers.base import (
     BLOCKER_TLS_ERROR,
     IPV4_CURL_OPTIONS,
     STATUS_BLOCKED,
+    STATUS_EMPTY_CONFIRMED,
     STATUS_NETWORK_ERROR,
+    STATUS_OK,
     STATUS_RATE_LIMITED,
+    STATUS_SKIPPED,
     ErrorDiagnostic,
     PortalDiagnostic,
     build_error_diagnostic,
@@ -678,7 +681,18 @@ class TestMultiChannelReporting(unittest.TestCase):
 
         report = self._base_report(
             portal_diagnostics=[
-                PortalDiagnostic(portal_name="WSO2", status="ok", http_status=200, raw_count=6),
+                PortalDiagnostic(
+                    portal_name="Rooster",
+                    status=STATUS_OK,
+                    http_status=200,
+                    raw_count=9,
+                    detail_fetches_used=3,
+                    matched_internships=2,
+                    matched_entry_level=1,
+                ),
+                PortalDiagnostic(portal_name="WSO2", status=STATUS_OK, http_status=200, raw_count=6),
+                PortalDiagnostic(portal_name="CodeGen", status=STATUS_EMPTY_CONFIRMED, http_status=200),
+                PortalDiagnostic(portal_name="Virtusa", status=STATUS_SKIPPED, message="aggregator fallback"),
                 PortalDiagnostic(
                     portal_name="HNB",
                     status=STATUS_NETWORK_ERROR,
@@ -768,15 +782,26 @@ class TestMultiChannelReporting(unittest.TestCase):
         self.assertIn("122.255.1.10", fields["TopJobs Connectivity Probe"])
         self.assertIn("IPv6", fields["TopJobs Connectivity Probe"])
 
-        # Second embed renders inline monospace per-portal table directly in Discord
+        # Second embed renders mobile-friendly grouped per-portal diagnostics without code blocks
         self.assertEqual(len(payload["embeds"]), 2)
-        table_embed = payload["embeds"][1]
-        self.assertIn("Per-Portal Diagnostics (4)", table_embed["title"])
-        self.assertIn("```text", table_embed["description"])
-        self.assertIn("WSO2", table_embed["description"])
-        self.assertIn("HNB", table_embed["description"])
-        self.assertIn("LinkedIn", table_embed["description"])
-        self.assertIn("TopJobs", table_embed["description"])
+        diag_embed = payload["embeds"][1]
+        self.assertIn("Per-Portal Diagnostics (7)", diag_embed["title"])
+        diag_desc = diag_embed["description"]
+        self.assertNotIn("```", diag_desc)
+        self.assertIn("**❌ Issues (3)**", diag_desc)
+        self.assertIn("**✅ Matched Jobs (1)**", diag_desc)
+        self.assertIn("**➖ OK, 0 Matches (1)**", diag_desc)
+        self.assertIn("**⚪ Empty / Skipped (2)**", diag_desc)
+        self.assertLess(diag_desc.index("**❌ Issues (3)**"), diag_desc.index("**✅ Matched Jobs (1)**"))
+        self.assertLess(diag_desc.index("**✅ Matched Jobs (1)**"), diag_desc.index("**➖ OK, 0 Matches (1)**"))
+        self.assertLess(diag_desc.index("**➖ OK, 0 Matches (1)**"), diag_desc.index("**⚪ Empty / Skipped (2)**"))
+        self.assertIn("• HNB: HTTP 403 · aws_elb_waf", diag_desc)
+        self.assertIn("• LinkedIn: HTTP 429 · rate_limit", diag_desc)
+        self.assertIn("• TopJobs: HTTP n/a · connect_timeout", diag_desc)
+        self.assertIn("• Rooster: 3 matched · 3 details · 9 total · HTTP 200", diag_desc)
+        self.assertIn("**➖ OK, 0 Matches (1)**\nWSO2", diag_desc)
+        self.assertIn("**⚪ Empty / Skipped (2)**\nCodeGen, Virtusa", diag_desc)
+        self.assertNotIn("curl.se/libcurl", diag_desc)
 
         degraded_val = fields["Degraded Portals"]
         self.assertIn("HNB", degraded_val)
@@ -795,6 +820,7 @@ class TestMultiChannelReporting(unittest.TestCase):
 
     def test_discord_stress_test_12_degraded_portals_with_huge_html_respects_all_limits(self):
         from services.run_reporter import (
+            DISCORD_MAX_DESC_LEN,
             DISCORD_MAX_EMBED_TOTAL,
             DISCORD_MAX_FIELD_VALUE_LEN,
             build_discord_payload,
@@ -837,6 +863,7 @@ class TestMultiChannelReporting(unittest.TestCase):
             html_out = format_html_run_summary(report, extra_secrets=[webhook])
 
         for emb in payload["embeds"]:
+            self.assertLessEqual(len(emb.get("description", "")), DISCORD_MAX_DESC_LEN)
             for fld in emb.get("fields", []):
                 self.assertLessEqual(len(fld["value"]), DISCORD_MAX_FIELD_VALUE_LEN)
             self.assertLessEqual(compute_embed_total_chars(emb), DISCORD_MAX_EMBED_TOTAL)
@@ -844,6 +871,13 @@ class TestMultiChannelReporting(unittest.TestCase):
         embed = payload["embeds"][0]
         fields = {f["name"]: f["value"] for f in embed["fields"]}
         self.assertIn("more)", fields["Degraded Portals"])
+        diag_embed = payload["embeds"][1]
+        self.assertIn("Per-Portal Diagnostics (12)", diag_embed["title"])
+        self.assertIn("**❌ Issues (12)**", diag_embed["description"])
+        self.assertNotIn("```", diag_embed["description"])
+        self.assertNotIn("**✅ Matched Jobs", diag_embed["description"])
+        self.assertNotIn("**➖ OK, 0 Matches", diag_embed["description"])
+        self.assertNotIn("**⚪ Empty / Skipped", diag_embed["description"])
         self.assertNotIn(webhook, json.dumps(payload))
         self.assertNotIn(webhook, html_out)
         # Ensure embedded </details> inside body is escaped and cannot break outer <details> balance
@@ -876,6 +910,12 @@ class TestMultiChannelReporting(unittest.TestCase):
         self.assertNotIn("Runner Egress", field_names)
         fields = {f["name"]: f["value"] for f in embed["fields"]}
         self.assertEqual(fields["Degraded Portals"], "None")
+        diag_embed = payload["embeds"][1]
+        self.assertIn("Per-Portal Diagnostics (1)", diag_embed["title"])
+        self.assertEqual(diag_embed["description"], "**➖ OK, 0 Matches (1)**\nWSO2")
+        self.assertNotIn("**❌ Issues", diag_embed["description"])
+        self.assertNotIn("**✅ Matched Jobs", diag_embed["description"])
+        self.assertNotIn("**⚪ Empty / Skipped", diag_embed["description"])
         self.assertIn("local / unavailable", html_out)
         self.assertNotIn("TopJobs Connectivity Probe", html_out)
         self.assertNotIn("<details>", html_out)

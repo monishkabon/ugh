@@ -5,7 +5,7 @@ import html
 import json
 import logging
 import os
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import urllib.parse
 
 import requests
@@ -14,6 +14,9 @@ from config.settings import DISCORD_WEBHOOK_URL
 from scrapers.base import (
     ERROR_BODY_PREVIEW_COMPACT_LIMIT,
     ERROR_BODY_PREVIEW_FULL_LIMIT,
+    STATUS_EMPTY_CONFIRMED,
+    STATUS_OK,
+    STATUS_SKIPPED,
     ErrorDiagnostic,
     PortalDiagnostic,
     mask_ip_address,
@@ -373,6 +376,10 @@ def _shrink_embed_by(embed: Dict[str, Any], excess: int) -> bool:
                     break
             header = f"```{lang}\n" if lang else "```\n"
             embed["description"] = header + "\n".join(kept) + "\n```"
+        elif "\n" in desc:
+            embed["description"] = _join_lines_with_overflow(
+                desc.splitlines(), max_len=target_len
+            )
         else:
             embed["description"] = _truncate_str(desc, target_len)
         return True
@@ -583,17 +590,110 @@ def _build_degraded_lines(
     ]
 
 
-_COMPACT_STATUS_LABELS: Dict[str, str] = {
-    "ok": "OK",
-    "empty_confirmed": "EMPT",
-    "skipped": "SKIP",
-    "rate_limited": "429",
-    "blocked": "403",
-    "layout_mismatch": "LAY",
-    "api_error": "API",
-    "network_error": "NET",
-    "parse_error": "ERR",
-}
+_PORTAL_ISSUE_CAUSE_MAX_LEN = 120
+
+
+def _sanitize_discord_portal_name(
+    portal_name: str,
+    extra_secrets: Optional[Sequence[str]] = None,
+) -> str:
+    """Normalize and redact a portal name for safe single-line Discord markdown rendering."""
+    cleaned = " ".join((portal_name or "").split()).replace("```", "")
+    return redact_text(cleaned, extra_secrets=extra_secrets)
+
+
+def _extract_concise_issue_cause(
+    diag: PortalDiagnostic,
+    extra_secrets: Optional[Sequence[str]] = None,
+    max_len: int = _PORTAL_ISSUE_CAUSE_MAX_LEN,
+) -> str:
+    """Extract a concise, redacted, single-line cause for a degraded/failed portal bullet."""
+    ed: Optional[ErrorDiagnostic] = getattr(diag, "error_diagnostic", None)
+    parts: List[str] = []
+    if ed is not None:
+        if ed.partial_context:
+            parts.append(
+                redact_text(ed.partial_context, extra_secrets=extra_secrets).strip()
+            )
+        redacted_body = redact_text(
+            ed.body_preview or "", extra_secrets=extra_secrets
+        ).strip()
+        if redacted_body:
+            parts.append(redacted_body)
+        else:
+            status_val = ed.http_status if ed.http_status is not None else diag.http_status
+            raw_err = redact_text(
+                strip_libcurl_boilerplate(ed.raw_error or ""),
+                extra_secrets=extra_secrets,
+            ).strip()
+            is_minimal_raw = not raw_err or (
+                status_val is not None
+                and raw_err.rstrip(": ").lower()
+                in (f"http error {status_val}", f"http {status_val}", str(status_val))
+            )
+            fallback_src = (
+                strip_libcurl_boilerplate(ed.summary or diag.message or "")
+                if is_minimal_raw
+                else raw_err
+            )
+            fallback = redact_text(fallback_src, extra_secrets=extra_secrets).strip()
+            if fallback:
+                parts.append(fallback)
+    else:
+        fallback = redact_text(
+            strip_libcurl_boilerplate(diag.message or ""),
+            extra_secrets=extra_secrets,
+        ).strip()
+        if fallback:
+            parts.append(fallback)
+
+    combined = " ".join("; ".join(p for p in parts if p).replace("```", " ").split())
+    if not combined:
+        return ""
+    return _truncate_str(combined, max_len, "…")
+
+
+def _format_discord_portal_issue_line(
+    diag: PortalDiagnostic,
+    extra_secrets: Optional[Sequence[str]] = None,
+) -> str:
+    """Format one degraded/failed portal bullet for the Per-Portal Diagnostics embed."""
+    portal = _sanitize_discord_portal_name(diag.portal_name, extra_secrets=extra_secrets)
+    ed: Optional[ErrorDiagnostic] = getattr(diag, "error_diagnostic", None)
+    status_val = (
+        ed.http_status
+        if ed is not None and ed.http_status is not None
+        else diag.http_status
+    )
+    http_part = f"HTTP {status_val}" if status_val is not None else "HTTP n/a"
+    reason = redact_text(
+        ed.blocker_class if ed is not None else diag.status,
+        extra_secrets=extra_secrets,
+    )
+    head = f"• {portal}: {http_part} · {reason}"
+    if diag.total_matched > 0:
+        head += f" ({diag.total_matched} matched)"
+    cause = _extract_concise_issue_cause(
+        diag,
+        extra_secrets=extra_secrets,
+        max_len=_PORTAL_ISSUE_CAUSE_MAX_LEN,
+    )
+    if cause:
+        return f"{head} — {cause}"
+    return head
+
+
+def _format_discord_portal_matched_line(
+    diag: PortalDiagnostic,
+    extra_secrets: Optional[Sequence[str]] = None,
+) -> str:
+    """Format one matched-jobs portal bullet with all four metrics clearly labeled."""
+    portal = _sanitize_discord_portal_name(diag.portal_name, extra_secrets=extra_secrets)
+    http_part = str(diag.http_status) if diag.http_status is not None else "n/a"
+    return (
+        f"• {portal}: {diag.total_matched} matched · "
+        f"{diag.detail_fetches_used} details · {diag.raw_count} total · HTTP {http_part}"
+    )
 
 
 def _format_discord_probe_table(
@@ -622,53 +722,192 @@ def _format_discord_probe_table(
     return "```text\n" + "\n".join(lines) + "\n```"
 
 
-def _format_discord_portal_table(
+def _format_discord_portal_diagnostics(
     diagnostics: Sequence[PortalDiagnostic],
     extra_secrets: Optional[Sequence[str]] = None,
     max_chars: int = DISCORD_MAX_DESC_LEN,
 ) -> str:
-    """Format all checked portals into an aligned monospace table for a Discord embed."""
-    sorted_diags = sorted(diagnostics, key=lambda d: d.portal_name.lower())
-    if not sorted_diags:
+    """Format checked portals as a mobile-friendly grouped bullet list within max_chars."""
+    if not diagnostics or max_chars <= 0:
         return ""
 
-    name_w = 18
-    header = f"{'Portal':<{name_w}} {'St':<4} {'HTTP':<4} {'Raw':>3} {'Mat':>3} {'Det':>3}"
-    sep = f"{'-' * name_w} {'-' * 4} {'-' * 4} {'-' * 3} {'-' * 3} {'-' * 3}"
-    rows: List[str] = []
-    for diag in sorted_diags:
-        raw_name = redact_text(diag.portal_name, extra_secrets=extra_secrets).replace("```", "")
-        name_cell = raw_name if len(raw_name) <= name_w else raw_name[: name_w - 1] + "…"
-        st_cell = _COMPACT_STATUS_LABELS.get(diag.status, diag.status[:4].upper())
-        http_cell = str(diag.http_status) if diag.http_status is not None else "n/a"
-        rows.append(
-            f"{name_cell:<{name_w}} {st_cell:<4} {http_cell:<4} "
-            f"{diag.raw_count:>3} {diag.total_matched:>3} {diag.detail_fetches_used:>3}"
+    issues: List[PortalDiagnostic] = []
+    matched: List[PortalDiagnostic] = []
+    ok_zero: List[PortalDiagnostic] = []
+    empty_skipped: List[PortalDiagnostic] = []
+
+    for diag in diagnostics:
+        if getattr(diag, "is_degraded", False):
+            issues.append(diag)
+        elif diag.total_matched > 0:
+            matched.append(diag)
+        elif diag.status == STATUS_OK:
+            ok_zero.append(diag)
+        elif diag.status in (STATUS_EMPTY_CONFIRMED, STATUS_SKIPPED):
+            empty_skipped.append(diag)
+
+    issues.sort(key=lambda d: d.portal_name.lower())
+    matched.sort(key=lambda d: (-d.total_matched, d.portal_name.lower()))
+    ok_zero.sort(key=lambda d: d.portal_name.lower())
+    empty_skipped.sort(key=lambda d: d.portal_name.lower())
+
+    groups: List[Tuple[str, str, List[str]]] = []
+    if issues:
+        groups.append(
+            (
+                f"**❌ Issues ({len(issues)})**",
+                "bullets",
+                [
+                    _format_discord_portal_issue_line(d, extra_secrets=extra_secrets)
+                    for d in issues
+                ],
+            )
+        )
+    if matched:
+        groups.append(
+            (
+                f"**✅ Matched Jobs ({len(matched)})**",
+                "bullets",
+                [
+                    _format_discord_portal_matched_line(d, extra_secrets=extra_secrets)
+                    for d in matched
+                ],
+            )
+        )
+    if ok_zero:
+        groups.append(
+            (
+                f"**➖ OK, 0 Matches ({len(ok_zero)})**",
+                "csv",
+                [
+                    _sanitize_discord_portal_name(d.portal_name, extra_secrets=extra_secrets)
+                    for d in ok_zero
+                ],
+            )
+        )
+    if empty_skipped:
+        groups.append(
+            (
+                f"**⚪ Empty / Skipped ({len(empty_skipped)})**",
+                "csv",
+                [
+                    _sanitize_discord_portal_name(d.portal_name, extra_secrets=extra_secrets)
+                    for d in empty_skipped
+                ],
+            )
         )
 
-    wrapper_overhead = len("```text\n") + len("\n```")
-    budget = max(120, max_chars - wrapper_overhead)
-    kept = [header, sep]
-    used = len(header) + 1 + len(sep)
-    for idx, row in enumerate(rows):
-        rem = len(rows) - idx - 1
-        reserve = len(f"\n... (+{rem} more)") if rem > 0 else 0
-        if used + 1 + len(row) <= budget - reserve:
-            kept.append(row)
-            used += 1 + len(row)
-        else:
-            omitted = len(rows) - idx
-            kept.append(f"... (+{omitted} more)")
-            break
+    if not groups:
+        return ""
 
-    return "```text\n" + "\n".join(kept) + "\n```"
+    total_items = sum(len(items) for _, _, items in groups)
+    rendered_sections: List[str] = []
+    rendered_items = 0
+    used_chars = 0
+
+    for header, mode, items in groups:
+        section_prefix = "\n\n" if rendered_sections else ""
+        header_block = f"{section_prefix}{header}\n"
+        remaining_before_group = total_items - rendered_items
+
+        if mode == "bullets":
+            kept_lines: List[str] = []
+            section_len = len(header_block)
+            stopped = False
+
+            for idx, line in enumerate(items):
+                rem_after = remaining_before_group - idx - 1
+                reserve = len(f"\n… (+{rem_after} more)") if rem_after > 0 else 0
+                line_sep = "\n" if kept_lines else ""
+                candidate_total = used_chars + section_len + len(line_sep) + len(line)
+
+                if candidate_total + reserve <= max_chars:
+                    kept_lines.append(line)
+                    section_len += len(line_sep) + len(line)
+                    rendered_items += 1
+                else:
+                    omitted = total_items - rendered_items
+                    if kept_lines:
+                        rendered_sections.append(
+                            f"{header}\n"
+                            + "\n".join(kept_lines)
+                            + f"\n… (+{omitted} more)"
+                        )
+                    elif rendered_sections:
+                        rendered_sections[-1] += f"\n… (+{omitted} more)"
+                    else:
+                        suffix = f"\n… (+{omitted - 1} more)" if omitted > 1 else ""
+                        line_budget = max_chars - len(header) - 1 - len(suffix)
+                        if line_budget >= 16:
+                            clipped = _truncate_str(line, line_budget, "…")
+                            rendered_sections.append(f"{header}\n{clipped}{suffix}")
+                        else:
+                            rendered_sections.append(
+                                _truncate_str(f"{header}\n{line}", max_chars, "…")
+                            )
+                    stopped = True
+                    break
+
+            if stopped:
+                break
+
+            rendered_sections.append(f"{header}\n" + "\n".join(kept_lines))
+            used_chars += section_len
+        else:
+            kept_names: List[str] = []
+            section_len = len(header_block)
+            stopped = False
+
+            for idx, name in enumerate(items):
+                rem_after = remaining_before_group - idx - 1
+                reserve = len(f"\n… (+{rem_after} more)") if rem_after > 0 else 0
+                name_sep = ", " if kept_names else ""
+                candidate_total = used_chars + section_len + len(name_sep) + len(name)
+
+                if candidate_total + reserve <= max_chars:
+                    kept_names.append(name)
+                    section_len += len(name_sep) + len(name)
+                    rendered_items += 1
+                else:
+                    omitted = total_items - rendered_items
+                    if kept_names:
+                        rendered_sections.append(
+                            f"{header}\n"
+                            + ", ".join(kept_names)
+                            + f"\n… (+{omitted} more)"
+                        )
+                    elif rendered_sections:
+                        rendered_sections[-1] += f"\n… (+{omitted} more)"
+                    else:
+                        suffix = f"\n… (+{omitted - 1} more)" if omitted > 1 else ""
+                        name_budget = max_chars - len(header) - 1 - len(suffix)
+                        if name_budget >= 8:
+                            clipped = _truncate_str(name, name_budget, "…")
+                            rendered_sections.append(f"{header}\n{clipped}{suffix}")
+                        else:
+                            rendered_sections.append(
+                                _truncate_str(f"{header}\n{name}", max_chars, "…")
+                            )
+                    stopped = True
+                    break
+
+            if stopped:
+                break
+
+            rendered_sections.append(f"{header}\n" + ", ".join(kept_names))
+            used_chars += section_len
+
+    result = "\n\n".join(rendered_sections)
+    if len(result) > max_chars:
+        result = _truncate_str(result, max_chars, "…")
+    return result
 
 
 def build_discord_payload(
     report: RunDiagnosticReport,
     extra_secrets: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Build a color-coded, redacted, size-bounded Discord webhook embed payload with inline tables."""
+    """Build a color-coded, redacted, size-bounded Discord webhook embed payload with grouped portal diagnostics."""
     sev = report.severity
     if sev == SEVERITY_ERROR:
         color = DISCORD_COLOR_ERROR
@@ -767,19 +1006,29 @@ def build_discord_payload(
         "footer": {"text": f"Ended {_format_utc(report.ended_at)}"},
     }
 
-    embeds: List[Dict[str, Any]] = [summary_embed]
+    bounded_summary = enforce_discord_limits({"embeds": [summary_embed]})["embeds"][0]
+    embeds: List[Dict[str, Any]] = [bounded_summary]
     if report.portal_diagnostics:
-        table_block = _format_discord_portal_table(
+        diag_title = f"📋 Per-Portal Diagnostics ({len(report.portal_diagnostics)})"
+        remaining_budget = (
+            DISCORD_MAX_EMBED_TOTAL
+            - compute_embed_total_chars(bounded_summary)
+            - len(diag_title)
+        )
+        desc_budget = min(DISCORD_MAX_DESC_LEN, max(0, remaining_budget))
+        portal_block = _format_discord_portal_diagnostics(
             report.portal_diagnostics,
             extra_secrets=extra_secrets,
+            max_chars=desc_budget,
         )
-        embeds.append(
-            {
-                "title": f"📋 Per-Portal Diagnostics ({len(report.portal_diagnostics)})",
-                "description": table_block,
-                "color": color,
-            }
-        )
+        if portal_block:
+            embeds.append(
+                {
+                    "title": diag_title,
+                    "description": portal_block,
+                    "color": color,
+                }
+            )
 
     raw_payload: Dict[str, Any] = {"embeds": embeds}
     return enforce_discord_limits(raw_payload)

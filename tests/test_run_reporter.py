@@ -9,10 +9,13 @@ import requests
 from scrapers.base import (
     STATUS_API_ERROR,
     STATUS_BLOCKED,
+    STATUS_EMPTY_CONFIRMED,
+    STATUS_NETWORK_ERROR,
     STATUS_OK,
     STATUS_RATE_LIMITED,
     STATUS_SKIPPED,
     PortalDiagnostic,
+    build_error_diagnostic,
 )
 from services.run_reporter import (
     DISCORD_COLOR_DEGRADED,
@@ -95,6 +98,17 @@ class TestRunReporter(unittest.TestCase):
         self.assertIn("Workday", fields_by_name["Degraded Portals"])
         self.assertIn("429", fields_by_name["Degraded Portals"])
         self.assertIn("HTTP 429 on search endpoint", fields_by_name["Degraded Portals"])
+        degraded_diag = degraded_payload["embeds"][1]
+        self.assertIn("Per-Portal Diagnostics (2)", degraded_diag["title"])
+        self.assertNotIn("```", degraded_diag["description"])
+        self.assertIn("**❌ Issues (1)**", degraded_diag["description"])
+        self.assertIn(
+            "• Workday: HTTP 429 · rate_limited — HTTP 429 on search endpoint",
+            degraded_diag["description"],
+        )
+        self.assertIn("**➖ OK, 0 Matches (1)**\nWSO2", degraded_diag["description"])
+        self.assertNotIn("**✅ Matched Jobs", degraded_diag["description"])
+        self.assertNotIn("**⚪ Empty / Skipped", degraded_diag["description"])
 
         # Error from stage flag failure without exception
         history_failed = _make_report(history_ok=False)
@@ -176,6 +190,203 @@ class TestRunReporter(unittest.TestCase):
         for fld in bounded_embed["fields"]:
             self.assertLessEqual(len(fld["value"]), DISCORD_MAX_FIELD_VALUE_LEN)
         self.assertLessEqual(compute_embed_total_chars(bounded_embed), DISCORD_MAX_EMBED_TOTAL)
+
+    def test_discord_per_portal_diagnostics_grouped_sections_hiding_and_limits(self):
+        timeout_ed = build_error_diagnostic(
+            portal_name="TopJobs",
+            error_category=STATUS_NETWORK_ERROR,
+            exc=RuntimeError("curl: (28) Connection timed out after 10000 ms"),
+            url="https://www.topjobs.lk/applicant/vacancybyfunctionalarea.jsp?FA=SDQ",
+            ip_family="ipv4",
+            elapsed_ms=10000,
+        )
+        report = _make_report(
+            portal_diagnostics=[
+                PortalDiagnostic(
+                    portal_name="TopJobs",
+                    status=STATUS_NETWORK_ERROR,
+                    http_status=None,
+                    message=timeout_ed.summary,
+                    error_diagnostic=timeout_ed,
+                ),
+                PortalDiagnostic(
+                    portal_name="Workday",
+                    status=STATUS_RATE_LIMITED,
+                    http_status=429,
+                    message="HTTP 429 on search endpoint",
+                ),
+                PortalDiagnostic(
+                    portal_name="Zeta",
+                    status=STATUS_OK,
+                    http_status=None,
+                    raw_count=3,
+                    detail_fetches_used=0,
+                    matched_internships=2,
+                ),
+                PortalDiagnostic(
+                    portal_name="Alpha",
+                    status=STATUS_OK,
+                    http_status=200,
+                    raw_count=20,
+                    detail_fetches_used=4,
+                    matched_internships=3,
+                    matched_entry_level=2,
+                ),
+                PortalDiagnostic(
+                    portal_name="Beta",
+                    status=STATUS_OK,
+                    http_status=200,
+                    raw_count=7,
+                    detail_fetches_used=1,
+                    matched_entry_level=2,
+                ),
+                PortalDiagnostic(portal_name="Dialog", status=STATUS_OK, http_status=200, raw_count=12),
+                PortalDiagnostic(portal_name="Ascentic", status=STATUS_OK, http_status=200, raw_count=4),
+                PortalDiagnostic(portal_name="Virtusa", status=STATUS_SKIPPED, message="aggregator fallback"),
+                PortalDiagnostic(portal_name="Cargills", status=STATUS_EMPTY_CONFIRMED, http_status=200),
+            ]
+        )
+
+        payload = build_discord_payload(report)
+        self.assertEqual(len(payload["embeds"]), 2)
+        diag_embed = payload["embeds"][1]
+        self.assertEqual(diag_embed["title"], "📋 Per-Portal Diagnostics (9)")
+        desc = diag_embed["description"]
+
+        self.assertNotIn("```", desc)
+        for abbr in ("EMPT", "SKIP", "LAY"):
+            self.assertNotIn(abbr, desc)
+
+        issues_hdr = "**❌ Issues (2)**"
+        matched_hdr = "**✅ Matched Jobs (3)**"
+        ok_hdr = "**➖ OK, 0 Matches (2)**"
+        empty_hdr = "**⚪ Empty / Skipped (2)**"
+        for hdr in (issues_hdr, matched_hdr, ok_hdr, empty_hdr):
+            self.assertIn(hdr, desc)
+        self.assertLess(desc.index(issues_hdr), desc.index(matched_hdr))
+        self.assertLess(desc.index(matched_hdr), desc.index(ok_hdr))
+        self.assertLess(desc.index(ok_hdr), desc.index(empty_hdr))
+
+        self.assertIn("• TopJobs: HTTP n/a · connect_timeout — ", desc)
+        self.assertIn("• Workday: HTTP 429 · rate_limited — HTTP 429 on search endpoint", desc)
+
+        alpha_line = "• Alpha: 5 matched · 4 details · 20 total · HTTP 200"
+        beta_line = "• Beta: 2 matched · 1 details · 7 total · HTTP 200"
+        zeta_line = "• Zeta: 2 matched · 0 details · 3 total · HTTP n/a"
+        self.assertIn(alpha_line, desc)
+        self.assertIn(beta_line, desc)
+        self.assertIn(zeta_line, desc)
+        self.assertLess(desc.index(alpha_line), desc.index(beta_line))
+        self.assertLess(desc.index(beta_line), desc.index(zeta_line))
+
+        self.assertIn(f"{ok_hdr}\nAscentic, Dialog", desc)
+        self.assertIn(f"{empty_hdr}\nCargills, Virtusa", desc)
+
+        # Hide empty groups when only one group is populated
+        only_matched = _make_report(
+            portal_diagnostics=[
+                PortalDiagnostic(
+                    portal_name="WSO2",
+                    status=STATUS_OK,
+                    http_status=200,
+                    raw_count=8,
+                    detail_fetches_used=2,
+                    matched_internships=1,
+                )
+            ]
+        )
+        only_matched_desc = build_discord_payload(only_matched)["embeds"][1]["description"]
+        self.assertEqual(
+            only_matched_desc,
+            "**✅ Matched Jobs (1)**\n• WSO2: 1 matched · 2 details · 8 total · HTTP 200",
+        )
+        self.assertNotIn("❌ Issues", only_matched_desc)
+        self.assertNotIn("➖ OK, 0 Matches", only_matched_desc)
+        self.assertNotIn("⚪ Empty / Skipped", only_matched_desc)
+
+        only_empty = _make_report(
+            portal_diagnostics=[
+                PortalDiagnostic(portal_name="CodeGen", status=STATUS_EMPTY_CONFIRMED, http_status=200),
+            ]
+        )
+        only_empty_desc = build_discord_payload(only_empty)["embeds"][1]["description"]
+        self.assertEqual(only_empty_desc, "**⚪ Empty / Skipped (1)**\nCodeGen")
+        self.assertNotIn("❌ Issues", only_empty_desc)
+        self.assertNotIn("✅ Matched Jobs", only_empty_desc)
+        self.assertNotIn("➖ OK, 0 Matches", only_empty_desc)
+
+        # Overflow truncation stays strictly within Discord 4,096 desc & 6,000 combined embed limits
+        secret_hook = "https://discord.com/api/webhooks/777/overflow-secret-token"
+        overflow_diags = (
+            [
+                PortalDiagnostic(
+                    portal_name=f"BrokenPortal{i:02d}",
+                    status=STATUS_API_ERROR,
+                    http_status=503,
+                    message=f"Gateway failure via {secret_hook} " + ("Z" * 180),
+                )
+                for i in range(35)
+            ]
+            + [
+                PortalDiagnostic(
+                    portal_name=f"MatchedPortal{i:02d}",
+                    status=STATUS_OK,
+                    http_status=200,
+                    raw_count=25,
+                    detail_fetches_used=5,
+                    matched_internships=i + 1,
+                )
+                for i in range(25)
+            ]
+            + [
+                PortalDiagnostic(portal_name=f"ZeroPortal{i:02d}", status=STATUS_OK, http_status=200)
+                for i in range(25)
+            ]
+            + [
+                PortalDiagnostic(portal_name=f"SkippedPortal{i:02d}", status=STATUS_SKIPPED)
+                for i in range(15)
+            ]
+        )
+        overflow_report = _make_report(
+            errors=[
+                RunErrorRecord(
+                    stage=f"Stage{i}",
+                    error_type="RuntimeError",
+                    message=f"Error {i} " + ("E" * 200),
+                )
+                for i in range(12)
+            ],
+            portal_diagnostics=overflow_diags,
+        )
+        with patch.dict(os.environ, {"DISCORD_WEBHOOK_URL": secret_hook}, clear=False):
+            overflow_payload = build_discord_payload(overflow_report)
+
+        self.assertEqual(len(overflow_payload["embeds"]), 2)
+        overflow_diag_embed = overflow_payload["embeds"][1]
+        self.assertEqual(overflow_diag_embed["title"], "📋 Per-Portal Diagnostics (100)")
+        overflow_desc = overflow_diag_embed["description"]
+        self.assertLessEqual(len(overflow_desc), DISCORD_MAX_DESC_LEN)
+        self.assertLessEqual(
+            compute_payload_embeds_total_chars(overflow_payload),
+            DISCORD_MAX_EMBED_TOTAL,
+        )
+        self.assertIn("… (+", overflow_desc)
+        self.assertIn("more)", overflow_desc)
+        self.assertNotIn("```", overflow_desc)
+        self.assertNotIn(secret_hook, json.dumps(overflow_payload))
+
+        # Verify comma-separated overflow truncation also uses deterministic "… (+N more)"
+        from services.run_reporter import _format_discord_portal_diagnostics
+
+        csv_only = [
+            PortalDiagnostic(portal_name=f"HealthyPortal{i:03d}", status=STATUS_OK, http_status=200)
+            for i in range(40)
+        ]
+        clipped_csv = _format_discord_portal_diagnostics(csv_only, max_chars=120)
+        self.assertLessEqual(len(clipped_csv), 120)
+        self.assertIn("**➖ OK, 0 Matches (40)**", clipped_csv)
+        self.assertIn("… (+", clipped_csv)
+        self.assertIn("more)", clipped_csv)
 
     def test_truncate_log_attachment_caps_size_preserves_tail_and_redacts(self):
         self.assertEqual(truncate_log_attachment(""), b"")
