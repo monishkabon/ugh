@@ -1,5 +1,8 @@
 .env
 venv/
+.venv-scraper/
+.wrangler/
+node_modules/
 __pycache__/
 *.pyc
 seenjobs.txt
