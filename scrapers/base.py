@@ -69,6 +69,10 @@ KEY_DIAGNOSTIC_HEADERS: Tuple[str, ...] = (
     "x-cache",
     "via",
     "location",
+    "x-relay-mode",
+    "x-relay-upstream-status",
+    "x-relay-error",
+    "x-relay-elapsed-ms",
 )
 
 BLOCKER_CLOUDFLARE_CHALLENGE = "cloudflare_challenge"
@@ -84,6 +88,23 @@ BLOCKER_DNS_ERROR = "dns_error"
 BLOCKER_TLS_ERROR = "tls_error"
 BLOCKER_CONNECTION_ERROR = "connection_error"
 BLOCKER_OTHER = "other"
+BLOCKER_RELAY_AUTH_ERROR = http_client.BLOCKER_RELAY_AUTH_ERROR
+BLOCKER_RELAY_TARGET_REJECTED = http_client.BLOCKER_RELAY_TARGET_REJECTED
+BLOCKER_RELAY_UPSTREAM_TIMEOUT = http_client.BLOCKER_RELAY_UPSTREAM_TIMEOUT
+BLOCKER_RELAY_UNREACHABLE = http_client.BLOCKER_RELAY_UNREACHABLE
+BLOCKER_PROXY_AUTH_ERROR = http_client.BLOCKER_PROXY_AUTH_ERROR
+BLOCKER_PROXY_CONNECT_ERROR = http_client.BLOCKER_PROXY_CONNECT_ERROR
+BLOCKER_PROXY_TIMEOUT = http_client.BLOCKER_PROXY_TIMEOUT
+
+EGRESS_BLOCKER_CLASSES = frozenset({
+    BLOCKER_RELAY_AUTH_ERROR,
+    BLOCKER_RELAY_TARGET_REJECTED,
+    BLOCKER_RELAY_UPSTREAM_TIMEOUT,
+    BLOCKER_RELAY_UNREACHABLE,
+    BLOCKER_PROXY_AUTH_ERROR,
+    BLOCKER_PROXY_CONNECT_ERROR,
+    BLOCKER_PROXY_TIMEOUT,
+})
 
 ALL_BLOCKER_CLASSES = frozenset({
     BLOCKER_CLOUDFLARE_CHALLENGE,
@@ -99,7 +120,7 @@ ALL_BLOCKER_CLASSES = frozenset({
     BLOCKER_TLS_ERROR,
     BLOCKER_CONNECTION_ERROR,
     BLOCKER_OTHER,
-})
+}) | EGRESS_BLOCKER_CLASSES
 
 _CLOUDFLARE_CHALLENGE_MARKERS: Tuple[str, ...] = (
     "just a moment",
@@ -137,10 +158,12 @@ RUNNER_EGRESS_ENV_VARS: Tuple[Tuple[str, str], ...] = (
 SENSITIVE_HEADER_NAMES = frozenset({
     "authorization",
     "proxy-authorization",
+    "proxy-authenticate",
     "cookie",
     "set-cookie",
     "x-api-key",
     "api-key",
+    "x-relay-key",
     "x-auth-token",
     "x-access-token",
     "x-csrf-token",
@@ -545,13 +568,25 @@ def classify_blocker(
     body_text: str = "",
     exc: Optional[BaseException] = None,
     raw_error: str = "",
+    egress_backend: str = http_client.EGRESS_DIRECT,
 ) -> str:
-    """Deterministically classify a failure into one of the 13 blocker_class tags."""
+    """Deterministically classify a failure into one of the blocker_class tags."""
     status = (
         http_status
         if isinstance(http_status, int) and not isinstance(http_status, bool)
         else None
     )
+    egress_cls, _ = http_client.classify_egress_error(
+        http_status=status,
+        headers=headers,
+        body_text=body_text,
+        exc=exc,
+        raw_error=raw_error,
+        egress_backend=egress_backend,
+    )
+    if egress_cls is not None:
+        return egress_cls
+
     key_headers, _ = _extract_key_and_redacted_headers(headers)
     server_lower = (key_headers.get("server") or "").strip().lower()
 
@@ -772,6 +807,8 @@ class ErrorDiagnostic:
     partial_context: str = ""
     tenant: str = ""
     phase: str = ""
+    egress_mode: str = http_client.EGRESS_DIRECT
+    egress_trail: str = ""
 
     @property
     def short_endpoint(self) -> str:
@@ -814,6 +851,8 @@ def build_error_diagnostic(
     tenant: str = "",
     phase: str = "",
     note: str = "",
+    egress_mode: str = http_client.EGRESS_DIRECT,
+    egress_trail: str = "",
 ) -> ErrorDiagnostic:
     """Build a fail-safe, redacted ErrorDiagnostic from HTTP responses and/or exceptions."""
     try:
@@ -852,12 +891,24 @@ def build_error_diagnostic(
             else strip_libcurl_boilerplate(note)
         )
 
+        clean_egress_mode = (
+            redact_text(_sanitize_inline_text(egress_mode))
+            if egress_mode
+            else http_client.EGRESS_DIRECT
+        )
+        clean_egress_trail = (
+            redact_text(_sanitize_inline_text(egress_trail))
+            if egress_trail
+            else ""
+        )
+
         blocker_class = classify_blocker(
             http_status=resolved_status,
             headers=headers,
             body_text=f"{raw_body} {body_preview}",
             exc=exc,
             raw_error=raw_error,
+            egress_backend=clean_egress_mode,
         )
 
         clean_note = strip_libcurl_boilerplate(note) if note else ""
@@ -946,6 +997,8 @@ def build_error_diagnostic(
             partial_context=clean_partial,
             tenant=clean_tenant,
             phase=clean_phase,
+            egress_mode=clean_egress_mode,
+            egress_trail=clean_egress_trail,
         )
     except Exception:
         return ErrorDiagnostic(
@@ -953,6 +1006,8 @@ def build_error_diagnostic(
             error_category=str(error_category or STATUS_NETWORK_ERROR),
             blocker_class=BLOCKER_OTHER,
             summary=redact_text(strip_libcurl_boilerplate(note or (str(exc) if exc else ""))),
+            egress_mode=str(egress_mode or http_client.EGRESS_DIRECT),
+            egress_trail=redact_text(str(egress_trail or "")),
         )
 
 
@@ -972,6 +1027,12 @@ class PortalDiagnostic:
     skip_reasons: Dict[str, int] = field(default_factory=dict)
     message: str = ""
     error_diagnostic: Optional[ErrorDiagnostic] = None
+    egress_mode: str = http_client.EGRESS_DIRECT
+    egress_trail: str = ""
+
+    @property
+    def egress_failover_occurred(self) -> bool:
+        return " -> " in (self.egress_trail or "")
 
     def record_skip(self, reason: str, count: int = 1) -> None:
         if not reason or count <= 0:
@@ -1010,12 +1071,17 @@ class PortalDiagnostic:
             if self.error_diagnostic is not None
             else ""
         )
+        trail_part = (
+            f" trail={redact_text(self.egress_trail)}"
+            if self.egress_failover_occurred
+            else ""
+        )
         msg_part = f" | note={self.message}" if self.message else ""
         return (
             f"[{self.status}] {self.portal_name}: {http_part} raw={self.raw_count} "
             f"matched={self.total_matched} (intern={self.matched_internships}, entry={self.matched_entry_level}) "
             f"details={self.detail_fetches_used} capped={self.detail_fetches_skipped_cap}"
-            f"{detail_429_part} skipped=[{skips}]{err_part}{msg_part}"
+            f"{detail_429_part} skipped=[{skips}] egress={self.egress_mode}{trail_part}{err_part}{msg_part}"
         )
 
 
@@ -1121,6 +1187,33 @@ class BaseScraper(ABC):
             if self.last_diagnostic.http_status is None and error_diagnostic.http_status is not None:
                 self.last_diagnostic.http_status = error_diagnostic.http_status
 
+    def _record_egress_outcome(self, result: http_client.EgressExecutionResult) -> None:
+        """Record active egress mode and preserve failover trails on self.last_diagnostic."""
+        self.last_diagnostic.egress_mode = result.egress_mode or http_client.EGRESS_DIRECT
+        if result.egress_trail:
+            if " -> " in result.egress_trail or not self.last_diagnostic.egress_failover_occurred:
+                self.last_diagnostic.egress_trail = redact_text(result.egress_trail)
+
+    def egress_get(
+        self,
+        url: str,
+        headers: Optional[dict] = None,
+        timeout: Any = None,
+        curl_options: Optional[Dict[Any, Any]] = None,
+        **kwargs: Any,
+    ) -> http_client.EgressExecutionResult:
+        """Issue a GET request via the Selective Egress Router scoped to self.name."""
+        result = http_client.execute_routed_get(
+            url,
+            portal_name=self.name,
+            headers=headers,
+            timeout=timeout,
+            curl_options=curl_options,
+            **kwargs,
+        )
+        self._record_egress_outcome(result)
+        return result
+
     def record_error_diagnostic(
         self,
         status: str,
@@ -1135,8 +1228,20 @@ class BaseScraper(ABC):
         tenant: str = "",
         phase: str = "",
         note: str = "",
+        egress_mode: Optional[str] = None,
+        egress_trail: Optional[str] = None,
     ) -> ErrorDiagnostic:
         """Build and attach a structured ErrorDiagnostic to self.last_diagnostic."""
+        resolved_egress_mode = (
+            egress_mode
+            if egress_mode is not None
+            else (self.last_diagnostic.egress_mode or http_client.EGRESS_DIRECT)
+        )
+        resolved_egress_trail = (
+            egress_trail
+            if egress_trail is not None
+            else (self.last_diagnostic.egress_trail or "")
+        )
         err_diag = build_error_diagnostic(
             portal_name=self.name,
             error_category=status,
@@ -1151,6 +1256,8 @@ class BaseScraper(ABC):
             tenant=tenant,
             phase=phase,
             note=note,
+            egress_mode=resolved_egress_mode,
+            egress_trail=resolved_egress_trail,
         )
         self.set_diagnostic_status(
             status,
@@ -1320,15 +1427,25 @@ class BaseScraper(ABC):
             headers if headers is not None else DEFAULT_HEADERS
         )
 
+        use_routed_egress = session is None and http_client.is_portal_egress_routed(self.name)
+
         for attempt in range(max_429_retries + 1):
             logged_403 = False
             attempt_start = time.monotonic()
+            attempt_egress_mode = self.last_diagnostic.egress_mode or http_client.EGRESS_DIRECT
+            attempt_egress_trail = self.last_diagnostic.egress_trail or ""
             try:
-                response = (
-                    session.get(url, headers=req_headers, timeout=timeout)
-                    if session is not None
-                    else http_client.get(url, headers=req_headers, timeout=timeout)
-                )
+                if session is not None:
+                    response = session.get(url, headers=req_headers, timeout=timeout)
+                elif use_routed_egress:
+                    egress_res = self.egress_get(url, headers=req_headers, timeout=timeout)
+                    attempt_egress_mode = egress_res.egress_mode
+                    attempt_egress_trail = egress_res.egress_trail
+                    if egress_res.exc is not None:
+                        raise egress_res.exc
+                    response = egress_res.response
+                else:
+                    response = http_client.get(url, headers=req_headers, timeout=timeout)
                 elapsed_ms = int((time.monotonic() - attempt_start) * 1000)
                 raw_status = getattr(response, "status_code", 200)
                 status_code = raw_status if isinstance(raw_status, int) else 200
@@ -1345,6 +1462,8 @@ class BaseScraper(ABC):
                         ip_family="default",
                         elapsed_ms=elapsed_ms,
                         phase="detail",
+                        egress_mode=attempt_egress_mode,
+                        egress_trail=attempt_egress_trail,
                     )
                     if on_429 is not None:
                         on_429()
@@ -1389,6 +1508,8 @@ class BaseScraper(ABC):
                         ip_family="default",
                         elapsed_ms=elapsed_ms,
                         phase="detail",
+                        egress_mode=attempt_egress_mode,
+                        egress_trail=attempt_egress_trail,
                     )
                     self.logger.warning(
                         f"{self.name} detail request returned HTTP {status_code} for {url}"
@@ -1425,6 +1546,8 @@ class BaseScraper(ABC):
                     ip_family="default",
                     elapsed_ms=elapsed_ms,
                     phase="detail",
+                    egress_mode=attempt_egress_mode,
+                    egress_trail=attempt_egress_trail,
                 )
                 if exc_status == 429:
                     self._last_detail_http_status = 429

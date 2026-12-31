@@ -3,7 +3,12 @@ import urllib.parse
 from typing import List, Set, Tuple
 
 from scrapers import http_client
-from scrapers.base import STATUS_NETWORK_ERROR, BaseScraper, extract_dict_details
+from scrapers.base import (
+    BLOCKER_AWS_ELB_WAF,
+    STATUS_NETWORK_ERROR,
+    BaseScraper,
+    extract_dict_details,
+)
 from models.job import Job
 from utils.text import clean_text
 from utils.matcher import is_relevant_job
@@ -51,9 +56,22 @@ class XpressJobsScraper(BaseScraper):
             for kw in self.EARLY_CAREER_KEYWORDS
         ]
 
-        for url in urls:
+        for idx, url in enumerate(urls):
             if self._fetch_and_parse(url, headers, seen_job_ids, found_jobs, pending_candidates):
                 any_success = True
+            elif (
+                idx == 0
+                and diag.raw_count == 0
+                and diag.error_diagnostic is not None
+                and diag.error_diagnostic.http_status == 403
+                and diag.error_diagnostic.blocker_class == BLOCKER_AWS_ELB_WAF
+            ):
+                remaining = len(urls) - 1
+                if remaining > 0:
+                    skip_note = f"aborted {remaining} remaining queries after initial aws_elb_waf 403"
+                    self.logger.warning(f"XpressJobs {skip_note}.")
+                    diag.error_diagnostic.partial_context = skip_note
+                break
 
         pending_candidates.sort(key=lambda item: item[0])
         for _, title, company, job_url, inline_details in pending_candidates:
@@ -91,8 +109,15 @@ class XpressJobsScraper(BaseScraper):
         diag = self.last_diagnostic
         req_start = time.monotonic()
         response = None
+        egress_mode = diag.egress_mode or http_client.EGRESS_DIRECT
+        egress_trail = diag.egress_trail or ""
         try:
-            response = http_client.get(url, headers=headers, timeout=25)
+            egress_res = self.egress_get(url, headers=headers, timeout=25)
+            egress_mode = egress_res.egress_mode
+            egress_trail = egress_res.egress_trail
+            if egress_res.exc is not None:
+                raise egress_res.exc
+            response = egress_res.response
             diag.http_status = response.status_code
             self.raise_for_status(response, url=url)
             data = response.json()
@@ -156,6 +181,8 @@ class XpressJobsScraper(BaseScraper):
                     ip_family="default",
                     elapsed_ms=elapsed_ms,
                     phase="search",
+                    egress_mode=egress_mode,
+                    egress_trail=egress_trail,
                 )
             return False
         except Exception as e:
@@ -170,5 +197,7 @@ class XpressJobsScraper(BaseScraper):
                     ip_family="default",
                     elapsed_ms=elapsed_ms,
                     phase="parse",
+                    egress_mode=egress_mode,
+                    egress_trail=egress_trail,
                 )
             return False
