@@ -384,13 +384,20 @@ class TopJobsScraper(BaseScraper):
 
         for attempt in range(max_429_retries + 1):
             attempt_start = time.monotonic()
+            attempt_egress_mode = self.last_diagnostic.egress_mode or http_client.EGRESS_DIRECT
+            attempt_egress_trail = self.last_diagnostic.egress_trail or ""
             try:
-                response = http_client.get(
+                egress_res = self.egress_get(
                     url,
                     headers=req_headers,
                     timeout=req_timeout,
                     curl_options=self.IPV4_CURL_OPTIONS,
                 )
+                attempt_egress_mode = egress_res.egress_mode
+                attempt_egress_trail = egress_res.egress_trail
+                if egress_res.exc is not None:
+                    raise egress_res.exc
+                response = egress_res.response
                 elapsed_ms = int((time.monotonic() - attempt_start) * 1000)
                 raw_status = getattr(response, "status_code", 200)
                 status_code = raw_status if isinstance(raw_status, int) else 200
@@ -407,6 +414,8 @@ class TopJobsScraper(BaseScraper):
                         ip_family="ipv4",
                         elapsed_ms=elapsed_ms,
                         phase="detail",
+                        egress_mode=attempt_egress_mode,
+                        egress_trail=attempt_egress_trail,
                     )
                     if self.is_cloudflare_challenge(response) or attempt >= max_429_retries:
                         self.logger.warning(f"{self.name} detail request returned HTTP 429 for {url}")
@@ -446,6 +455,8 @@ class TopJobsScraper(BaseScraper):
                         ip_family="ipv4",
                         elapsed_ms=elapsed_ms,
                         phase="detail",
+                        egress_mode=attempt_egress_mode,
+                        egress_trail=attempt_egress_trail,
                     )
                     self.logger.warning(
                         f"{self.name} detail request returned HTTP {status_code} for {url}"
@@ -479,6 +490,8 @@ class TopJobsScraper(BaseScraper):
                     ip_family="ipv4",
                     elapsed_ms=elapsed_ms,
                     phase="detail",
+                    egress_mode=attempt_egress_mode,
+                    egress_trail=attempt_egress_trail,
                 )
                 if exc_status == 429:
                     self._last_detail_http_status = 429
@@ -566,6 +579,8 @@ class TopJobsScraper(BaseScraper):
         last_resp: Any = None
         last_url: Optional[str] = None
         last_elapsed_ms: Optional[int] = None
+        last_egress_mode: str = http_client.EGRESS_DIRECT
+        last_egress_trail: str = ""
         order_counter = 0
 
         # Phase 1: Fetch all enabled IT functional areas with per-category error isolation
@@ -574,12 +589,17 @@ class TopJobsScraper(BaseScraper):
             req_start = time.monotonic()
             response = None
             try:
-                response = http_client.get(
+                egress_res = self.egress_get(
                     category_url,
                     headers=DEFAULT_HEADERS,
                     timeout=self.request_timeout,
                     curl_options=self.IPV4_CURL_OPTIONS,
                 )
+                last_egress_mode = egress_res.egress_mode
+                last_egress_trail = egress_res.egress_trail
+                if egress_res.exc is not None:
+                    raise egress_res.exc
+                response = egress_res.response
                 diag.http_status = response.status_code
                 self.raise_for_status(response, url=category_url)
                 any_success = True
@@ -657,6 +677,8 @@ class TopJobsScraper(BaseScraper):
                 ip_family="ipv4",
                 elapsed_ms=last_elapsed_ms,
                 phase="listing",
+                egress_mode=last_egress_mode,
+                egress_trail=last_egress_trail,
             )
 
         telemetry["deduplicated_count"] = len(candidates_by_key)

@@ -54,8 +54,15 @@ class HnbScraper(BaseScraper):
             )
             req_start = time.monotonic()
             response = None
+            egress_mode = diag.egress_mode or http_client.EGRESS_DIRECT
+            egress_trail = diag.egress_trail or ""
             try:
-                response = http_client.get(url, headers=headers, timeout=20)
+                egress_res = self.egress_get(url, headers=headers, timeout=20)
+                egress_mode = egress_res.egress_mode
+                egress_trail = egress_res.egress_trail
+                if egress_res.exc is not None:
+                    raise egress_res.exc
+                response = egress_res.response
                 diag.http_status = response.status_code
                 self.raise_for_status(response, url=url)
                 any_success = True
@@ -142,6 +149,8 @@ class HnbScraper(BaseScraper):
                         ip_family="default",
                         elapsed_ms=elapsed_ms,
                         phase="listing",
+                        egress_mode=egress_mode,
+                        egress_trail=egress_trail,
                     )
                 break
             except Exception as e:
@@ -156,6 +165,8 @@ class HnbScraper(BaseScraper):
                         ip_family="default",
                         elapsed_ms=elapsed_ms,
                         phase="parse",
+                        egress_mode=egress_mode,
+                        egress_trail=egress_trail,
                     )
                 break
 
