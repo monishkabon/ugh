@@ -46,6 +46,15 @@ on:
           - 'chrome'
           - 'firefox'
           - 'safari'
+      runner_target:
+        description: 'Runner target override (auto respects SCRAPER_RUNNER_MODE repo var, defaulting to github-hosted)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - 'auto'
+          - 'github-hosted'
+          - 'self-hosted'
       diagnose_softsora:
         description: 'Run IPv4/IPv6 curl connectivity check against softsora.com/careers'
         required: false
@@ -65,7 +74,9 @@ permissions:
 
 jobs:
   scrape:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.inputs.runner_target == 'self-hosted' || ((github.event.inputs.runner_target == '' || github.event.inputs.runner_target == 'auto') && vars.SCRAPER_RUNNER_MODE == 'self-hosted')) && fromJSON('["self-hosted","linux","vps-sg"]') || 'ubuntu-latest' }}
+    env:
+      SCRAPER_RUNNER_MODE: ${{ (github.event.inputs.runner_target == 'self-hosted' || ((github.event.inputs.runner_target == '' || github.event.inputs.runner_target == 'auto') && vars.SCRAPER_RUNNER_MODE == 'self-hosted')) && 'self_hosted' || 'github_hosted' }}
 
     steps:
       - name: Checkout repository
@@ -74,11 +85,13 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: ${{ env.SCRAPER_RUNNER_MODE != 'self_hosted' }}
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Cache pip packages
+        if: ${{ env.SCRAPER_RUNNER_MODE != 'self_hosted' }}
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
@@ -87,9 +100,22 @@ jobs:
             ${{ runner.os }}-pip-
 
       - name: Install dependencies
+        if: ${{ env.SCRAPER_RUNNER_MODE != 'self_hosted' }}
         run: |
           pip install -r requirements.txt
           playwright install chromium --with-deps
+
+      - name: Set up isolated virtualenv (self-hosted)
+        if: ${{ env.SCRAPER_RUNNER_MODE == 'self_hosted' }}
+        run: |
+          rm -rf ../state-worktree .tmp-* *.tmp logs/*.tmp
+          if [ ! -x .venv-scraper/bin/python ]; then
+            python3 -m venv .venv-scraper
+          fi
+          .venv-scraper/bin/pip install --upgrade pip
+          .venv-scraper/bin/pip install -r requirements.txt
+          .venv-scraper/bin/playwright install chromium
+          echo "${PWD}/.venv-scraper/bin" >> "$GITHUB_PATH"
 
       - name: Restore scraper state
         run: |
@@ -177,6 +203,116 @@ jobs:
           PY
           exit 0
 
+      - name: Probe egress backends
+        if: ${{ env.SCRAPER_RUNNER_MODE != 'self_hosted' }}
+        env:
+          EGRESS_RELAY_URL: ${{ secrets.EGRESS_RELAY_URL }}
+          EGRESS_RELAY_SECRET: ${{ secrets.EGRESS_RELAY_SECRET }}
+          PORTAL_EGRESS_PROXY_URL: ${{ secrets.PORTAL_EGRESS_PROXY_URL }}
+        run: |
+          set +e
+          python - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.parse
+
+          from curl_cffi.const import CurlIpResolve, CurlOpt
+          from scrapers import http_client
+          from scrapers.base import classify_blocker
+          from utils.logging_config import redact_text
+
+          cfg = http_client.resolve_egress_config()
+          if cfg.worker is None and cfg.proxy is None:
+              print("Egress backend probes skipped: no Worker relay or VPS proxy configured.")
+              raise SystemExit(0)
+
+          targets = [
+              ("www.topjobs.lk", "https://www.topjobs.lk/applicant/vacancybyfunctionalarea.jsp?FA=SDQ", True),
+              ("xpress.jobs", "https://xpress.jobs/api/jobs/organizationJobs?page=1&pageSize=1&sortBy=SortedCreateDate+DESC&organizationId=1379", False),
+          ]
+          ipv4_opts = {CurlOpt.IPRESOLVE: int(CurlIpResolve.V4)}
+          results = []
+
+          def _probe_one(backend, label, url, use_ipv4):
+              t0 = time.monotonic()
+              req_url = url
+              req_headers = {"Accept": "application/json, text/html;q=0.9, */*;q=0.8", "Accept-Language": "en-US,en;q=0.9"}
+              kwargs = {"timeout": (6, 12)}
+              if use_ipv4:
+                  kwargs["curl_options"] = ipv4_opts
+              if backend == http_client.EGRESS_CF_WORKER and cfg.worker is not None:
+                  req_url = f"{cfg.worker.url}?url={urllib.parse.quote(url, safe='')}"
+                  req_headers["X-Relay-Key"] = cfg.worker.secret
+              elif backend == http_client.EGRESS_VPS_PROXY and cfg.proxy is not None:
+                  kwargs["proxies"] = {"http": cfg.proxy.url, "https": cfg.proxy.url}
+
+              try:
+                  resp = http_client.get(req_url, headers=req_headers, **kwargs)
+                  elapsed_s = f"{time.monotonic() - t0:.3f}"
+                  status = getattr(resp, "status_code", 0)
+                  headers = getattr(resp, "headers", None) or {}
+                  server = "unknown"
+                  for k, v in (headers.items() if hasattr(headers, "items") else []):
+                      if str(k).strip().lower() == "server" and str(v).strip():
+                          server = redact_text(" ".join(str(v).split()))
+                          break
+                  if isinstance(status, int) and 200 <= status < 300:
+                      outcome = "ok"
+                  else:
+                      outcome = classify_blocker(
+                          http_status=status if isinstance(status, int) else None,
+                          headers=headers,
+                          egress_backend=backend,
+                      )
+                  rec = {
+                      "backend": backend,
+                      "target": label,
+                      "http_status": str(status),
+                      "elapsed_s": elapsed_s,
+                      "server": server,
+                      "outcome": outcome,
+                  }
+              except Exception as exc:
+                  elapsed_s = f"{time.monotonic() - t0:.3f}"
+                  outcome = classify_blocker(
+                      exc=exc,
+                      raw_error=redact_text(str(exc)),
+                      egress_backend=backend,
+                  )
+                  rec = {
+                      "backend": backend,
+                      "target": label,
+                      "http_status": "000",
+                      "elapsed_s": elapsed_s,
+                      "server": "unknown",
+                      "outcome": outcome,
+                  }
+              results.append(rec)
+              print(
+                  f"Egress Probe [{rec['backend']}] {rec['target']}: "
+                  f"http={rec['http_status']} elapsed_s={rec['elapsed_s']} "
+                  f"server={rec['server']} outcome={rec['outcome']}"
+              )
+
+          if cfg.worker is not None:
+              for label, url, use_ipv4 in targets:
+                  _probe_one(http_client.EGRESS_CF_WORKER, label, url, use_ipv4)
+          if cfg.proxy is not None:
+              for label, url, use_ipv4 in targets:
+                  _probe_one(http_client.EGRESS_VPS_PROXY, label, url, use_ipv4)
+
+          github_env = os.environ.get("GITHUB_ENV", "")
+          if github_env and results:
+              try:
+                  encoded = redact_text(json.dumps(results, ensure_ascii=True))
+                  with open(github_env, "a", encoding="utf-8") as fh:
+                      fh.write(f"EGRESS_BACKEND_PROBES_JSON={encoded}\n")
+              except Exception as exc:
+                  print(f"::warning::Failed to export egress backend probe results: {redact_text(str(exc))}")
+          PY
+          exit 0
+
       - name: Log runner egress telemetry
         run: |
           set +e
@@ -252,6 +388,11 @@ jobs:
           STRICT_ROLE_MATCH: ${{ secrets.STRICT_ROLE_MATCH }}
           ENABLE_VIRTUSA_SCRAPER: ${{ vars.ENABLE_VIRTUSA_SCRAPER || 'false' }}
           SCRAPER_IMPERSONATE: ${{ (github.event.inputs.impersonate != '' && github.event.inputs.impersonate != 'default') && github.event.inputs.impersonate || vars.SCRAPER_IMPERSONATE || 'chrome' }}
+          EGRESS_RELAY_URL: ${{ secrets.EGRESS_RELAY_URL }}
+          EGRESS_RELAY_SECRET: ${{ secrets.EGRESS_RELAY_SECRET }}
+          PORTAL_EGRESS_PROXY_URL: ${{ secrets.PORTAL_EGRESS_PROXY_URL }}
+          EGRESS_STRATEGY: ${{ vars.EGRESS_STRATEGY || 'auto' }}
+          EGRESS_ROUTED_PORTALS: ${{ vars.EGRESS_ROUTED_PORTALS || 'TopJobs,XpressJobs,HNB' }}
           CLEAN_JOB_HISTORY: 'true'
           SEND_WEEKLY_REPORT: ${{ (github.event.schedule == '27 3 * * 1' || github.event.inputs.send_weekly_report == 'true') && 'true' || 'false' }}
           SEND_TREND_REPORT: ${{ (github.event.schedule == '37 3 1 * *' || github.event.inputs.send_trend_report == 'true') && 'true' || 'false' }}
@@ -291,3 +432,9 @@ jobs:
           cd -
           rm -rf ../state-worktree
           git worktree prune
+
+      - name: Clean stale temporary artifacts (self-hosted)
+        if: ${{ always() && env.SCRAPER_RUNNER_MODE == 'self_hosted' }}
+        run: |
+          rm -rf ../state-worktree .tmp-* *.tmp logs/*.tmp
+          git worktree prune 2>/dev/null || true

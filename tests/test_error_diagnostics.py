@@ -447,7 +447,9 @@ class TestUnifiedErrorDiagnostics(unittest.TestCase):
         self.assertEqual(c13, BLOCKER_OTHER)
         seen.add(c13)
 
-        self.assertEqual(seen, ALL_BLOCKER_CLASSES)
+        from scrapers.base import EGRESS_BLOCKER_CLASSES
+
+        self.assertEqual(seen, ALL_BLOCKER_CLASSES - EGRESS_BLOCKER_CLASSES)
 
     def test_blank_curl_cffi_403_reconstructs_summary_and_strips_html_scripts(self):
         resp = FakeHttpResponse(

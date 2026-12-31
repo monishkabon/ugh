@@ -1,0 +1,11 @@
+name = "internship-scraper-egress-relay"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+# Bounded upstream fetch timeout in milliseconds (kept below TopJobs' 20s read timeout)
+UPSTREAM_TIMEOUT_MS = "18000"
+
+# Secrets (NEVER commit plaintext values here):
+# Provision via: npx wrangler secret put RELAY_SECRET

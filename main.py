@@ -9,6 +9,7 @@ from typing import List, Optional
 
 from config.settings import JOB_HISTORY_FILE, SCRAPER_LOG_FILE
 from models.job import ALERT_TYPE_ENTRY_LEVEL, Job
+from scrapers import http_client
 from scrapers.base import PortalDiagnostic
 from services.job_history import (
     JobHistoryError,
@@ -28,6 +29,8 @@ from services.run_reporter import (
     RunDiagnosticReport,
     RunErrorRecord,
     detect_run_trigger,
+    load_egress_backend_probes,
+    load_egress_config_summary,
     load_runner_egress_summary,
     load_topjobs_probe_result,
     resolve_report_mode,
@@ -130,6 +133,7 @@ def run_scraper(
     discord_report_mode: Optional[str] = None,
 ) -> bool:
     """Main entry point — orchestrates concurrent scrapers, deduplicates, records history, and notifies."""
+    http_client.reset_egress_state()
     active_log_file = setup_logging(log_file=log_file)
     run_log_handler = attach_run_log_handler()
     is_dry_run = _should_dry_run(dry_run)
@@ -302,6 +306,8 @@ def run_scraper(
                 run_log=captured_log,
                 egress_summary=load_runner_egress_summary(),
                 topjobs_probe=load_topjobs_probe_result(),
+                egress_backend_probes=load_egress_backend_probes(),
+                egress_config_summary=load_egress_config_summary(),
             )
             _dispatch_run_reports(
                 dry_report,
@@ -463,6 +469,8 @@ def run_scraper(
             run_log=captured_log,
             egress_summary=load_runner_egress_summary(),
             topjobs_probe=load_topjobs_probe_result(),
+            egress_backend_probes=load_egress_backend_probes(),
+            egress_config_summary=load_egress_config_summary(),
         )
         _dispatch_run_reports(
             final_report,

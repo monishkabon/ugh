@@ -11,6 +11,7 @@ import urllib.parse
 import requests
 
 from config.settings import DISCORD_WEBHOOK_URL
+from scrapers import http_client
 from scrapers.base import (
     ERROR_BODY_PREVIEW_COMPACT_LIMIT,
     ERROR_BODY_PREVIEW_FULL_LIMIT,
@@ -93,6 +94,92 @@ class TopJobsProbeResult:
     v6_ip: str = "unknown"
     v6_connect_s: str = "unknown"
     available: bool = False
+
+
+@dataclass
+class EgressBackendProbeResult:
+    """Non-sensitive CI connectivity probe result for a configured egress backend."""
+
+    backend: str
+    target: str
+    http_status: str = "000"
+    elapsed_s: str = "unknown"
+    server: str = "unknown"
+    outcome: str = "unknown"
+
+
+@dataclass
+class EgressConfigSummary:
+    """Non-sensitive summary of active runner mode, egress strategy, and backend labels."""
+
+    runner_mode: str = "github_hosted"
+    strategy: str = "worker_then_vps"
+    active_backends: Tuple[str, ...] = (http_client.EGRESS_DIRECT,)
+
+    @property
+    def is_non_default(self) -> bool:
+        return (
+            self.runner_mode == "self_hosted"
+            or any(b != http_client.EGRESS_DIRECT for b in self.active_backends)
+        )
+
+    def format_compact(self) -> str:
+        backends_label = ", ".join(self.active_backends) if self.active_backends else http_client.EGRESS_DIRECT
+        if self.runner_mode == "self_hosted":
+            return redact_text(f"self_hosted · [{backends_label}]")
+        return redact_text(f"{self.runner_mode} · {self.strategy} · [{backends_label}]")
+
+
+def load_egress_backend_probes(
+    env: Optional[Mapping[str, str]] = None,
+) -> List[EgressBackendProbeResult]:
+    """Load EGRESS_BACKEND_PROBES_JSON exported by the CI backend probe step."""
+    source = os.environ if env is None else env
+    raw = source.get("EGRESS_BACKEND_PROBES_JSON", "")
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+
+    results: List[EgressBackendProbeResult] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        backend = redact_text(" ".join(str(item.get("backend", "") or "").split()).strip())
+        target = redact_text(" ".join(str(item.get("target", "") or "").split()).strip())
+        if not backend or not target:
+            continue
+        http_status = redact_text(" ".join(str(item.get("http_status", "000") or "000").split()).strip())
+        elapsed_s = redact_text(" ".join(str(item.get("elapsed_s", "unknown") or "unknown").split()).strip())
+        server = redact_text(" ".join(str(item.get("server", "unknown") or "unknown").split()).strip())
+        outcome = redact_text(" ".join(str(item.get("outcome", "unknown") or "unknown").split()).strip())
+        results.append(
+            EgressBackendProbeResult(
+                backend=backend,
+                target=target,
+                http_status=http_status or "000",
+                elapsed_s=elapsed_s or "unknown",
+                server=server or "unknown",
+                outcome=outcome or "unknown",
+            )
+        )
+    return results
+
+
+def load_egress_config_summary(
+    env: Optional[Mapping[str, str]] = None,
+) -> EgressConfigSummary:
+    """Resolve non-sensitive runner/egress strategy summary without exposing secrets or hosts."""
+    cfg = http_client.resolve_egress_config(env=env)
+    return EgressConfigSummary(
+        runner_mode=cfg.runner_mode,
+        strategy=cfg.strategy,
+        active_backends=cfg.active_backend_labels,
+    )
 
 
 def _clean_env_field(env: Mapping[str, str], key: str, default: str = "unknown") -> str:
@@ -200,6 +287,8 @@ class RunDiagnosticReport:
     egress_summary: Optional[RunnerEgressSummary] = None
     topjobs_probe: Optional[TopJobsProbeResult] = None
     ci_run_url: Optional[str] = None
+    egress_backend_probes: List[EgressBackendProbeResult] = field(default_factory=list)
+    egress_config_summary: Optional[EgressConfigSummary] = None
 
     @property
     def degraded_portals(self) -> List[PortalDiagnostic]:
@@ -513,7 +602,11 @@ def _format_discord_degraded_line(
 
     status_val = ed.http_status if ed.http_status is not None else diag.http_status
     http_part = f"HTTP {status_val}" if status_val is not None else "HTTP n/a"
+    egress_mode = getattr(ed, "egress_mode", None) or getattr(diag, "egress_mode", "") or http_client.EGRESS_DIRECT
+    egress_trail = getattr(ed, "egress_trail", "") or getattr(diag, "egress_trail", "") or ""
     tags: List[str] = [http_part, ed.blocker_class]
+    if egress_mode and egress_mode != http_client.EGRESS_DIRECT:
+        tags.append(f"egress={egress_mode}")
     if ed.server_header and ed.server_header != "unknown":
         tags.append(f"server={ed.server_header}")
     if ed.key_headers.get("cf-mitigated"):
@@ -530,6 +623,8 @@ def _format_discord_degraded_line(
     head = f"• {portal} [{', '.join(tags)}]"
     if ed.short_endpoint and ed.short_endpoint != "unknown":
         head += f" ({ed.short_endpoint})"
+    if " -> " in egress_trail:
+        head += f" [trail={redact_text(egress_trail, extra_secrets=extra_secrets)}]"
     if ed.partial_context:
         head += f" [{ed.partial_context}]"
 
@@ -670,7 +765,13 @@ def _format_discord_portal_issue_line(
         ed.blocker_class if ed is not None else diag.status,
         extra_secrets=extra_secrets,
     )
-    head = f"• {portal}: {http_part} · {reason}"
+    egress_mode = getattr(diag, "egress_mode", "") or http_client.EGRESS_DIRECT
+    egress_suffix = (
+        f" · egress={redact_text(egress_mode, extra_secrets=extra_secrets)}"
+        if egress_mode != http_client.EGRESS_DIRECT
+        else ""
+    )
+    head = f"• {portal}: {http_part} · {reason}{egress_suffix}"
     if diag.total_matched > 0:
         head += f" ({diag.total_matched} matched)"
     cause = _extract_concise_issue_cause(
@@ -690,10 +791,40 @@ def _format_discord_portal_matched_line(
     """Format one matched-jobs portal bullet with all four metrics clearly labeled."""
     portal = _sanitize_discord_portal_name(diag.portal_name, extra_secrets=extra_secrets)
     http_part = str(diag.http_status) if diag.http_status is not None else "n/a"
+    egress_mode = getattr(diag, "egress_mode", "") or http_client.EGRESS_DIRECT
+    egress_trail = getattr(diag, "egress_trail", "") or ""
+    extra = ""
+    if " -> " in egress_trail:
+        extra = f" · egress={redact_text(egress_trail, extra_secrets=extra_secrets)}"
+    elif egress_mode != http_client.EGRESS_DIRECT:
+        extra = f" · egress={redact_text(egress_mode, extra_secrets=extra_secrets)}"
     return (
         f"• {portal}: {diag.total_matched} matched · "
-        f"{diag.detail_fetches_used} details · {diag.raw_count} total · HTTP {http_part}"
+        f"{diag.detail_fetches_used} details · {diag.raw_count} total · HTTP {http_part}{extra}"
     )
+
+
+def _format_discord_backend_probes_table(
+    probes: Sequence[EgressBackendProbeResult],
+    extra_secrets: Optional[Sequence[str]] = None,
+) -> str:
+    """Format configured egress backend connectivity probes as a compact monospace table."""
+    def _cell(val: str, width: int) -> str:
+        clean = redact_text((val or "unknown").replace("```", "` ` `"), extra_secrets=extra_secrets)
+        if len(clean) > width:
+            return clean[: max(1, width - 1)] + "…"
+        return clean.ljust(width)
+
+    lines = [
+        "Backend          Target          HTTP Time(s) Server",
+        "---------------- --------------- ---- ------- ------------",
+    ]
+    for probe in probes[:10]:
+        lines.append(
+            f"{_cell(probe.backend, 16)} {_cell(probe.target, 15)} "
+            f"{_cell(probe.http_status, 4)} {_cell(probe.elapsed_s, 7)} {_cell(probe.server, 12)}"
+        )
+    return "```text\n" + "\n".join(lines) + "\n```"
 
 
 def _format_discord_probe_table(
@@ -932,6 +1063,16 @@ def build_discord_payload(
         if report.topjobs_probe is not None
         else load_topjobs_probe_result()
     )
+    backend_probes = (
+        report.egress_backend_probes
+        if report.egress_backend_probes
+        else load_egress_backend_probes()
+    )
+    egress_cfg = (
+        report.egress_config_summary
+        if report.egress_config_summary is not None
+        else load_egress_config_summary()
+    )
 
     mode_label = redact_text(report.mode_label, extra_secrets=extra_secrets)
     description = (
@@ -965,11 +1106,16 @@ def build_discord_payload(
         },
     ]
 
-    if egress.available:
+    if egress.available or egress_cfg.is_non_default:
+        egress_parts: List[str] = []
+        if egress.available:
+            egress_parts.append(egress.format_compact())
+        if egress_cfg.is_non_default:
+            egress_parts.append(egress_cfg.format_compact())
         fields.append(
             {
                 "name": "Runner Egress",
-                "value": redact_text(egress.format_compact(), extra_secrets=extra_secrets),
+                "value": redact_text(" | ".join(egress_parts), extra_secrets=extra_secrets),
                 "inline": False,
             }
         )
@@ -979,6 +1125,17 @@ def build_discord_payload(
             {
                 "name": "TopJobs Connectivity Probe",
                 "value": _format_discord_probe_table(probe, extra_secrets=extra_secrets),
+                "inline": False,
+            }
+        )
+
+    if backend_probes:
+        fields.append(
+            {
+                "name": "Egress Backend Probes",
+                "value": _format_discord_backend_probes_table(
+                    backend_probes, extra_secrets=extra_secrets
+                ),
                 "inline": False,
             }
         )
@@ -1076,6 +1233,16 @@ def format_html_run_summary(
         if report.topjobs_probe is not None
         else load_topjobs_probe_result()
     )
+    backend_probes = (
+        report.egress_backend_probes
+        if report.egress_backend_probes
+        else load_egress_backend_probes()
+    )
+    egress_cfg = (
+        report.egress_config_summary
+        if report.egress_config_summary is not None
+        else load_egress_config_summary()
+    )
     degraded_portals = report.degraded_portals
     error_lines = _build_error_lines(report, extra_secrets=extra_secrets)
     sorted_diags = sorted(report.portal_diagnostics, key=lambda d: d.portal_name.lower())
@@ -1107,6 +1274,30 @@ def format_html_run_summary(
                         <td><code>{_esc_html(probe.v6_connect_s, extra_secrets)}</code></td>
                     </tr>
                 </tbody>
+            </table>
+        </section>"""
+
+    backend_probe_section = ""
+    if backend_probes:
+        bp_rows = "".join(
+            f"<tr>"
+            f"<td><code>{_esc_html(bp.backend, extra_secrets)}</code></td>"
+            f"<td><code>{_esc_html(bp.target, extra_secrets)}</code></td>"
+            f"<td><code>{_esc_html(bp.http_status, extra_secrets)}</code></td>"
+            f"<td><code>{_esc_html(bp.elapsed_s, extra_secrets)}</code></td>"
+            f"<td><code>{_esc_html(bp.server, extra_secrets)}</code></td>"
+            f"<td><code>{_esc_html(bp.outcome, extra_secrets)}</code></td>"
+            f"</tr>"
+            for bp in backend_probes
+        )
+        backend_probe_section = f"""
+        <section class="card">
+            <h2>Egress Backend Probes</h2>
+            <table>
+                <thead>
+                    <tr><th>Backend</th><th>Target</th><th>HTTP Status</th><th>Elapsed (s)</th><th>Server</th><th>Outcome</th></tr>
+                </thead>
+                <tbody>{bp_rows}</tbody>
             </table>
         </section>"""
 
@@ -1148,11 +1339,25 @@ def format_html_run_summary(
                 else strip_libcurl_boilerplate(diag.message)
             )
             cause_text = _truncate_str(cause_raw or "—", ERROR_BODY_PREVIEW_COMPACT_LIMIT, "…")
+            egress_mode = (
+                getattr(ed, "egress_mode", None)
+                or getattr(diag, "egress_mode", "")
+                or http_client.EGRESS_DIRECT
+            )
+            egress_trail = (
+                getattr(ed, "egress_trail", "")
+                or getattr(diag, "egress_trail", "")
+                or ""
+            )
+            egress_cell = f"<code>{_esc_html(egress_mode, extra_secrets)}</code>"
+            if " -> " in egress_trail:
+                egress_cell += f"<br/><small><code>{_esc_html(egress_trail, extra_secrets)}</code></small>"
             deg_rows.append(
                 f"<tr>"
                 f"<td><strong>{_esc_html(diag.portal_name, extra_secrets)}</strong></td>"
                 f"<td><code>{_esc_html(status_text, extra_secrets)}</code></td>"
                 f"<td><span class=\"tag\">{_esc_html(blocker_text, extra_secrets)}</span></td>"
+                f"<td>{egress_cell}</td>"
                 f"<td><code>{_esc_html(transport_text, extra_secrets)}</code></td>"
                 f"<td><code>{_esc_html(server_text, extra_secrets)}</code></td>"
                 f"<td><code>{_esc_html(endpoint_short, extra_secrets)}</code></td>"
@@ -1164,6 +1369,10 @@ def format_html_run_summary(
             summary_label = f"{diag.portal_name} — {blocker_text} ({http_label})"
             if ed is not None:
                 meta_bits: List[str] = []
+                if egress_mode:
+                    meta_bits.append(f"egress={egress_mode}")
+                if egress_trail:
+                    meta_bits.append(f"trail={egress_trail}")
                 if ed.tenant:
                     meta_bits.append(f"tenant={ed.tenant}")
                 if ed.phase:
@@ -1212,7 +1421,7 @@ def format_html_run_summary(
 
         degraded_body = (
             "<table><thead><tr>"
-            "<th>Portal</th><th>Status</th><th>Blocker Class</th><th>Transport / IP</th>"
+            "<th>Portal</th><th>Status</th><th>Blocker Class</th><th>Egress</th><th>Transport / IP</th>"
             "<th>Server</th><th>Endpoint</th><th>Short Cause</th>"
             "</tr></thead><tbody>"
             + "".join(deg_rows)
@@ -1228,10 +1437,16 @@ def format_html_run_summary(
         portal_rows = []
         for diag in sorted_diags:
             http_val = str(diag.http_status) if diag.http_status is not None else "n/a"
+            p_egress_mode = getattr(diag, "egress_mode", "") or http_client.EGRESS_DIRECT
+            p_egress_trail = getattr(diag, "egress_trail", "") or ""
+            p_egress_cell = f"<code>{_esc_html(p_egress_mode, extra_secrets)}</code>"
+            if " -> " in p_egress_trail:
+                p_egress_cell += f"<br/><small><code>{_esc_html(p_egress_trail, extra_secrets)}</code></small>"
             portal_rows.append(
                 f"<tr>"
                 f"<td>{_esc_html(diag.portal_name, extra_secrets)}</td>"
                 f"<td><code>{_esc_html(diag.status, extra_secrets)}</code></td>"
+                f"<td>{p_egress_cell}</td>"
                 f"<td>{_esc_html(http_val, extra_secrets)}</td>"
                 f"<td>{diag.raw_count}</td>"
                 f"<td>{diag.total_matched}</td>"
@@ -1243,7 +1458,7 @@ def format_html_run_summary(
             )
         all_portals_body = (
             "<table><thead><tr>"
-            "<th>Portal</th><th>Status</th><th>HTTP</th><th>Raw</th><th>Matched</th>"
+            "<th>Portal</th><th>Status</th><th>Egress</th><th>HTTP</th><th>Raw</th><th>Matched</th>"
             "<th>Intern</th><th>Entry</th><th>Details</th><th>Note</th>"
             "</tr></thead><tbody>"
             + "".join(portal_rows)
@@ -1315,8 +1530,10 @@ def format_html_run_summary(
     <div class="metric"><div class="k">Portals Checked</div><div class="v">{len(report.portal_diagnostics)} ({len(degraded_portals)} degraded)</div></div>
     <div class="metric"><div class="k">Stage Health</div><div class="v">history={report.history_ok}, weekly={report.weekly_ok}, trend={report.trend_ok}</div></div>
     <div class="metric"><div class="k">Runner Egress</div><div class="v">{_esc_html(egress.format_compact(), extra_secrets)}</div></div>
+    <div class="metric"><div class="k">Egress Routing</div><div class="v">{_esc_html(egress_cfg.format_compact(), extra_secrets)}</div></div>
   </div>
   {probe_section}
+  {backend_probe_section}
   <section class="card">
     <h2>Errors / Exceptions</h2>
     {errors_body}
