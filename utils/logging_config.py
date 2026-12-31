@@ -2,7 +2,9 @@
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import re
 from typing import List, Optional, Sequence
+import urllib.parse
 
 from config.settings import (
     DISCORD_WEBHOOK_URL,
@@ -13,6 +15,45 @@ from config.settings import (
     SCRAPER_LOG_FILE,
     TREND_REPORT_EMAIL,
 )
+
+_CREDENTIALED_URL_RE = re.compile(
+    r"(?:https?|socks5h?|socks5|socks4a?)://[^/\s:@]+:[^/\s@]+@[^\s\"'<>|]+",
+    re.IGNORECASE,
+)
+_RELAY_KEY_HEADER_RE = re.compile(
+    r"(?i)(x-relay-key\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)"
+)
+
+
+def _extract_url_sensitive_tokens(raw_url: str, *, include_host: bool = True) -> List[str]:
+    """Extract full URL, credentials, and optionally private host/netloc tokens for redaction."""
+    tokens: List[str] = []
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return tokens
+    tokens.append(cleaned)
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        if parsed.username:
+            if len(parsed.username) >= 3:
+                tokens.append(parsed.username)
+            unquoted_user = urllib.parse.unquote(parsed.username)
+            if len(unquoted_user) >= 3:
+                tokens.append(unquoted_user)
+        if parsed.password:
+            if len(parsed.password) >= 3:
+                tokens.append(parsed.password)
+            unquoted_pass = urllib.parse.unquote(parsed.password)
+            if len(unquoted_pass) >= 3:
+                tokens.append(unquoted_pass)
+        if include_host:
+            if parsed.netloc and len(parsed.netloc) >= 4:
+                tokens.append(parsed.netloc)
+            if parsed.hostname and len(parsed.hostname) >= 4:
+                tokens.append(parsed.hostname)
+    except Exception:
+        pass
+    return tokens
 
 
 def _collect_secret_values() -> List[str]:
@@ -26,11 +67,19 @@ def _collect_secret_values() -> List[str]:
         os.getenv("GMAIL_ADDRESS", ""),
         os.getenv("TREND_REPORT_EMAIL", ""),
         os.getenv("DISCORD_WEBHOOK_URL", ""),
+        os.getenv("EGRESS_RELAY_SECRET", ""),
     ]
     raw_notify = f"{NOTIFY_EMAIL},{os.getenv('NOTIFY_EMAIL', '')}"
     for entry in raw_notify.split(","):
         if entry.strip():
             candidates.append(entry.strip())
+
+    candidates.extend(
+        _extract_url_sensitive_tokens(os.getenv("EGRESS_RELAY_URL", ""), include_host=True)
+    )
+    candidates.extend(
+        _extract_url_sensitive_tokens(os.getenv("PORTAL_EGRESS_PROXY_URL", ""), include_host=True)
+    )
 
     # Deduplicate and keep longest strings first so partial substrings do not leak.
     unique = {val.strip() for val in candidates if val and val.strip()}
@@ -38,21 +87,23 @@ def _collect_secret_values() -> List[str]:
 
 
 def redact_text(text: str, extra_secrets: Optional[Sequence[str]] = None) -> str:
-    """Replace all configured and extra secret values in text with [REDACTED]."""
+    """Replace all configured secrets, extra secrets, credentialed proxy URIs, and relay keys."""
     if not text:
         return text
     secret_set = set(_collect_secret_values())
     for val in extra_secrets or ():
         if isinstance(val, str) and val.strip():
             secret_set.add(val.strip())
-    if not secret_set:
-        return text
 
-    ordered_secrets = sorted(secret_set, key=len, reverse=True)
     redacted = text
-    for secret in ordered_secrets:
-        if secret in redacted:
-            redacted = redacted.replace(secret, "[REDACTED]")
+    if secret_set:
+        ordered_secrets = sorted(secret_set, key=len, reverse=True)
+        for secret in ordered_secrets:
+            if secret in redacted:
+                redacted = redacted.replace(secret, "[REDACTED]")
+
+    redacted = _CREDENTIALED_URL_RE.sub("[REDACTED_PROXY]", redacted)
+    redacted = _RELAY_KEY_HEADER_RE.sub(r"\1[REDACTED]", redacted)
     return redacted
 
 
