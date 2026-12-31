@@ -1,0 +1,28 @@
+name: Deploy Egress Relay Worker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/egress-relay/**"
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Worker unit tests
+        run: node --test infra/egress-relay/tests/worker.test.mjs
+
+      - name: Deploy Cloudflare Worker & sync RELAY_SECRET
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: infra/egress-relay
+          secrets: |
+            RELAY_SECRET
+        env:
+          RELAY_SECRET: ${{ secrets.EGRESS_RELAY_SECRET }}
